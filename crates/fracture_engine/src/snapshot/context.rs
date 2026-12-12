@@ -7,6 +7,7 @@ use std::sync::Arc;
 use fem::quadrature::Rule;
 use fem::snapshot::{GaussPointData, GaussPointSnapshot};
 use model::ElementKind;
+use serde::{Deserialize, Serialize};
 
 use crate::{FractureError, Result};
 
@@ -37,7 +38,8 @@ impl ElementEntry {
 /// Spatially varying crack-face pressure or traction evaluator.
 #[derive(Clone)]
 pub enum FaceTractionField {
-    /// Scalar pressure `p(xyz)` (positive pushing into the element: `t = -p * n_outward`).
+    /// Scalar pressure `p(xyz)` evaluated at reference coordinates `X`
+    /// (positive pushing into the element: `t = -p * n_outward`).
     Pressure(Arc<dyn Fn([f64; 3]) -> f64 + Send + Sync>),
     /// Vector traction `t(xyz)` in global coordinates.
     Traction(Arc<dyn Fn([f64; 3]) -> [f64; 3] + Send + Sync>),
@@ -144,6 +146,17 @@ impl LoadSchedule {
     }
 }
 
+/// Kinematics convention for a crack-face surface load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceLoadKinematics {
+    /// Fixed nominal traction integrated on the reference surface (`dA_0`).
+    #[default]
+    ReferenceDead,
+    /// Follower scalar pressure pulled back from the deformed surface via Nanson's relation.
+    DeformedFollower,
+}
+
 /// Explicit crack-face load entry keyed by `(elem_label, face_idx)`.
 #[derive(Debug, Clone)]
 pub struct CrackFaceLoad {
@@ -152,6 +165,7 @@ pub struct CrackFaceLoad {
     pub face_idx: usize,
     pub traction: TractionSpec,
     pub schedule: LoadSchedule,
+    pub kinematics: FaceLoadKinematics,
 }
 
 /// Concrete, deterministic (`BTreeMap`-backed) static mesh, material, and crack-face context.
@@ -222,6 +236,18 @@ impl FractureContext {
                 return Err(FractureError::InvalidInput(format!(
                     "crack face index {} out of range for element {} ({:?})",
                     cf.face_idx, cf.elem_label, entry.kind
+                )));
+            }
+            if cf.kinematics == FaceLoadKinematics::DeformedFollower
+                && matches!(
+                    cf.traction,
+                    TractionSpec::UniformTraction(_)
+                        | TractionSpec::Field(FaceTractionField::Traction(_))
+                )
+            {
+                return Err(FractureError::InvalidInput(format!(
+                    "DeformedFollower crack-face load on element {} face {} requires scalar pressure",
+                    cf.elem_label, cf.face_idx
                 )));
             }
         }
@@ -356,5 +382,87 @@ impl DomainSubsetCache {
 
     pub fn node_count(&self) -> usize {
         self.displacements.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn single_hex8_ctx(traction: TractionSpec, kinematics: FaceLoadKinematics) -> FractureContext {
+        let mut nodes = BTreeMap::new();
+        for (idx, xyz) in [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            nodes.insert((idx + 1) as u32, xyz);
+        }
+        let mut elements = BTreeMap::new();
+        elements.insert(
+            1,
+            ElementEntry {
+                kind: ElementKind::Hex8,
+                nodes: (1..=8).collect(),
+                rule: Rule::Hex(2),
+                young: 200_000.0,
+                poisson: 0.3,
+            },
+        );
+        FractureContext {
+            nodes,
+            elements,
+            crack_faces: vec![CrackFaceLoad {
+                elem_label: 1,
+                face_idx: 0,
+                traction,
+                schedule: LoadSchedule::GlobalLoadFactor,
+                kinematics,
+            }],
+            initial_stress_active: false,
+        }
+    }
+
+    #[test]
+    fn deformed_follower_requires_scalar_pressure() {
+        assert!(single_hex8_ctx(
+            TractionSpec::UniformPressure(10.0),
+            FaceLoadKinematics::DeformedFollower,
+        )
+        .validate()
+        .is_ok());
+
+        assert!(single_hex8_ctx(
+            TractionSpec::Field(FaceTractionField::pressure(|xyz| xyz[0])),
+            FaceLoadKinematics::DeformedFollower,
+        )
+        .validate()
+        .is_ok());
+
+        assert!(matches!(
+            single_hex8_ctx(
+                TractionSpec::UniformTraction([1.0, 0.0, 0.0]),
+                FaceLoadKinematics::DeformedFollower,
+            )
+            .validate(),
+            Err(FractureError::InvalidInput(_))
+        ));
+
+        assert!(matches!(
+            single_hex8_ctx(
+                TractionSpec::Field(FaceTractionField::traction(|_| [1.0, 0.0, 0.0])),
+                FaceLoadKinematics::DeformedFollower,
+            )
+            .validate(),
+            Err(FractureError::InvalidInput(_))
+        ));
     }
 }

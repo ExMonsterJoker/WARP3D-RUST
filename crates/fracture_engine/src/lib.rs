@@ -39,8 +39,8 @@ pub use result::{
 };
 pub use snapshot::{
     AnalyticalSnapshot, CrackFaceLoad, CrackFaceTractionSet, DomainSubsetCache, ElementEntry,
-    FaceTractionField, FieldCraftContext, FractureContext, InitialStateBaseline, LoadSchedule,
-    TractionSpec, apply_consistent_face_tractions,
+    FaceLoadKinematics, FaceTractionField, FieldCraftContext, FractureContext,
+    InitialStateBaseline, LoadSchedule, TractionSpec, apply_consistent_face_tractions,
 };
 
 /// Conflicting capability or runtime state under [`KinematicsMode::FiniteStrain`].
@@ -68,6 +68,25 @@ impl fmt::Display for FiniteStrainConflict {
     }
 }
 
+/// Typed blocking reason for mechanical-only interaction-integral inapplicability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MechanicalOnlyReason {
+    Plasticity,
+    InitialStateJ7J8,
+    FiniteStrain,
+}
+
+impl fmt::Display for MechanicalOnlyReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plasticity => f.write_str("plasticity"),
+            Self::InitialStateJ7J8 => f.write_str("initial_state_j7_j8"),
+            Self::FiniteStrain => f.write_str("finite_strain"),
+        }
+    }
+}
+
 /// Diagnostic payload recorded when a mechanical-only interaction integral is inapplicable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MechanicalOnlyDiagnostic {
@@ -77,6 +96,55 @@ pub struct MechanicalOnlyDiagnostic {
     pub max_initial_eigenstrain: f64,
     pub initial_stress_active: bool,
     pub baseline_present: bool,
+    #[serde(default)]
+    pub plasticity_active: bool,
+    #[serde(default)]
+    pub finite_strain_active: bool,
+    #[serde(default)]
+    pub initial_state_j7_j8_active: bool,
+}
+
+impl MechanicalOnlyDiagnostic {
+    /// Typed blocking reasons active in this diagnostic.
+    pub fn blocking_reasons(&self) -> Vec<MechanicalOnlyReason> {
+        let mut reasons = Vec::new();
+        if self.plasticity_active {
+            reasons.push(MechanicalOnlyReason::Plasticity);
+        }
+        if self.initial_state_j7_j8_active {
+            reasons.push(MechanicalOnlyReason::InitialStateJ7J8);
+        }
+        if self.finite_strain_active {
+            reasons.push(MechanicalOnlyReason::FiniteStrain);
+        }
+        reasons
+    }
+}
+
+impl fmt::Display for MechanicalOnlyDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reasons = self.blocking_reasons();
+        if !reasons.is_empty() {
+            f.write_str("reasons=[")?;
+            for (i, r) in reasons.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{r}")?;
+            }
+            f.write_str("], ")?;
+        }
+        write!(
+            f,
+            "eps_p={:.3e}, w_p0={:.3e}, eps_th={:.3e}, eps_0={:.3e}, init_stress={}, baseline={}",
+            self.max_plastic_strain,
+            self.max_w_plastic_0,
+            self.max_thermal_strain,
+            self.max_initial_eigenstrain,
+            self.initial_stress_active,
+            self.baseline_present,
+        )
+    }
 }
 
 /// Errors returned by `crates/fracture_engine`.
@@ -93,6 +161,9 @@ pub enum FractureError {
     /// Unsupported combination with `KinematicsMode::FiniteStrain`.
     UnsupportedFiniteStrainCombination(FiniteStrainConflict),
     /// Simultaneous crack-face tractions and active thermal strain in one step.
+    #[deprecated(
+        note = "no longer emitted; combined small-strain crack-face tractions and thermal strains are supported"
+    )]
     CombinedFaceTractionAndThermal {
         elem_label: u32,
         max_thermal_strain: f64,
@@ -154,6 +225,7 @@ impl fmt::Display for FractureError {
             Self::UnsupportedFiniteStrainCombination(conflict) => {
                 write!(f, "unsupported finite-strain combination: {conflict}")
             }
+            #[allow(deprecated)]
             Self::CombinedFaceTractionAndThermal {
                 elem_label,
                 max_thermal_strain,
@@ -161,16 +233,9 @@ impl fmt::Display for FractureError {
                 f,
                 "combined crack-face traction and thermal strain ({max_thermal_strain:.3e}) on element {elem_label}"
             ),
-            Self::MechanicalOnlyViolation(diag) => write!(
-                f,
-                "mechanical-only interaction integral violation (eps_p={:.3e}, w_p0={:.3e}, eps_th={:.3e}, eps_0={:.3e}, init_stress={}, baseline={})",
-                diag.max_plastic_strain,
-                diag.max_w_plastic_0,
-                diag.max_thermal_strain,
-                diag.max_initial_eigenstrain,
-                diag.initial_stress_active,
-                diag.baseline_present,
-            ),
+            Self::MechanicalOnlyViolation(diag) => {
+                write!(f, "mechanical-only interaction integral violation ({diag})")
+            }
             Self::InvalidBaselineIncrement {
                 baseline_increment,
                 snapshot_increment,
@@ -241,3 +306,49 @@ impl From<model::Error> for FractureError {
 
 /// Crate-wide `Result` alias.
 pub type Result<T> = std::result::Result<T, FractureError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mechanical_only_diagnostic_reasons_and_display() {
+        let diag = MechanicalOnlyDiagnostic {
+            max_plastic_strain: 1.0e-3,
+            max_w_plastic_0: 2.0,
+            max_thermal_strain: 0.0,
+            max_initial_eigenstrain: 0.0,
+            initial_stress_active: false,
+            baseline_present: false,
+            plasticity_active: true,
+            finite_strain_active: true,
+            initial_state_j7_j8_active: true,
+        };
+        assert_eq!(
+            diag.blocking_reasons(),
+            vec![
+                MechanicalOnlyReason::Plasticity,
+                MechanicalOnlyReason::InitialStateJ7J8,
+                MechanicalOnlyReason::FiniteStrain,
+            ]
+        );
+        let msg = FractureError::MechanicalOnlyViolation(diag).to_string();
+        assert!(msg.contains("reasons=[plasticity, initial_state_j7_j8, finite_strain]"));
+
+        let thermal_only = MechanicalOnlyDiagnostic {
+            max_plastic_strain: 0.0,
+            max_w_plastic_0: 0.0,
+            max_thermal_strain: 1.0e-5,
+            max_initial_eigenstrain: 0.0,
+            initial_stress_active: false,
+            baseline_present: false,
+            plasticity_active: false,
+            finite_strain_active: false,
+            initial_state_j7_j8_active: false,
+        };
+        assert!(thermal_only.blocking_reasons().is_empty());
+        let thermal_msg = thermal_only.to_string();
+        assert!(!thermal_msg.contains("reasons="));
+        assert!(thermal_msg.starts_with("eps_p="));
+    }
+}

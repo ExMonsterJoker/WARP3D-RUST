@@ -9,7 +9,8 @@ use model::{
 };
 
 use crate::snapshot::context::{
-    CrackFaceLoad, ElementEntry, FaceTractionField, FractureContext, LoadSchedule, TractionSpec,
+    CrackFaceLoad, ElementEntry, FaceLoadKinematics, FaceTractionField, FractureContext,
+    LoadSchedule, TractionSpec,
 };
 use crate::{FractureError, Result};
 
@@ -319,6 +320,12 @@ impl FieldCraftContext {
             );
         }
 
+        let pressure_kinematics = match &step.procedure {
+            Procedure::NonlinearStatic(nl) if nl.nonlinear_geometry => {
+                FaceLoadKinematics::DeformedFollower
+            }
+            _ => FaceLoadKinematics::ReferenceDead,
+        };
         let mut crack_faces = Vec::new();
         for &load_name in native_crack_face_load_names {
             if !step.loads.contains(load_name) {
@@ -347,6 +354,7 @@ impl FieldCraftContext {
                             face_idx,
                             traction: TractionSpec::UniformPressure(*magnitude),
                             schedule: schedule.clone(),
+                            kinematics: pressure_kinematics,
                         });
                     }
                 }
@@ -366,6 +374,7 @@ impl FieldCraftContext {
                             face_idx,
                             traction: TractionSpec::UniformTraction(*vector),
                             schedule: schedule.clone(),
+                            kinematics: FaceLoadKinematics::ReferenceDead,
                         });
                     }
                 }
@@ -410,6 +419,7 @@ impl FieldCraftContext {
                     face_idx,
                     traction: TractionSpec::Field(token.field.clone()),
                     schedule: schedule.clone(),
+                    kinematics: FaceLoadKinematics::ReferenceDead,
                 });
             }
         }
@@ -468,5 +478,138 @@ fn resolve_load_schedule(model: &Model, step: &Step, load_name: &str) -> Result<
             load_name: load_name.to_owned(),
             reason: format!("unsupported step procedure {other:?} for crack-face loads"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{Material, NonlinearStatic, Section};
+
+    fn single_hex8_model() -> Model {
+        let mut m = Model::default();
+        for (i, xyz) in [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m.set_node((i + 1) as u32, xyz).unwrap();
+        }
+        m.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8])
+            .unwrap();
+        m.add_material(
+            "steel",
+            Material {
+                elastic: Some(Elastic::Isotropic {
+                    young: 200_000.0,
+                    poisson: 0.3,
+                }),
+                ..Material::default()
+            },
+        )
+        .unwrap();
+        m.add_set(
+            "all",
+            Set {
+                elements: vec![1],
+                ..Set::default()
+            },
+        )
+        .unwrap();
+        m.add_set(
+            "crack_face",
+            Set {
+                faces: vec![ElementFace {
+                    element: 1,
+                    face: 1,
+                }],
+                ..Set::default()
+            },
+        )
+        .unwrap();
+        m.add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "steel".into(),
+                kind: SectionKind::Solid {},
+                formulation: Formulation::default(),
+                reference_point: None,
+            },
+        )
+        .unwrap();
+        m.add_load(
+            "p_face",
+            Load::Pressure {
+                set: "crack_face".into(),
+                magnitude: 10.0,
+            },
+        )
+        .unwrap();
+        m.add_load(
+            "t_face",
+            Load::Traction {
+                set: "crack_face".into(),
+                vector: [0.0, 10.0, 0.0],
+            },
+        )
+        .unwrap();
+        let mut s_lin = Step::new(
+            "Lin",
+            Procedure::NonlinearStatic(NonlinearStatic {
+                nonlinear_geometry: false,
+                ..NonlinearStatic::default()
+            }),
+        );
+        s_lin.loads.insert("p_face".into());
+        m.add_step(s_lin, None).unwrap();
+
+        let mut s_nl = Step::new(
+            "NL",
+            Procedure::NonlinearStatic(NonlinearStatic {
+                nonlinear_geometry: true,
+                ..NonlinearStatic::default()
+            }),
+        );
+        s_nl.loads.insert("p_face".into());
+        s_nl.loads.insert("t_face".into());
+        m.add_step(s_nl, None).unwrap();
+        m
+    }
+
+    #[test]
+    fn from_model_with_tractions_maps_face_load_kinematics() {
+        let m = single_hex8_model();
+        let ctx_lin = FieldCraftContext::from_model_with_tractions(&m, "Lin", &["p_face"], &[], false)
+            .unwrap();
+        assert_eq!(
+            ctx_lin.crack_faces[0].kinematics,
+            FaceLoadKinematics::ReferenceDead
+        );
+
+        let ctx_nl = FieldCraftContext::from_model_with_tractions(
+            &m,
+            "NL",
+            &["p_face", "t_face"],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx_nl.crack_faces[0].kinematics,
+            FaceLoadKinematics::DeformedFollower
+        );
+        assert_eq!(
+            ctx_nl.crack_faces[1].kinematics,
+            FaceLoadKinematics::ReferenceDead
+        );
     }
 }

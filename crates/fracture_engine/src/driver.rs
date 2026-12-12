@@ -31,7 +31,7 @@ use crate::result::{
     RESULT_SCHEMA_VERSION, StationResult, StepMetadata,
 };
 use crate::snapshot::baseline::InitialStateBaseline;
-use crate::snapshot::context::{DomainSubsetCache, FractureContext, TractionSpec};
+use crate::snapshot::context::{DomainSubsetCache, FractureContext};
 use crate::{FiniteStrainConflict, FractureError, MechanicalOnlyDiagnostic, Result};
 
 /// Mutually exclusive residual-stress formulation for domain `J` (`dielem_a.f`).
@@ -417,7 +417,6 @@ impl PreparedDomain {
             ));
         }
         let cache = DomainSubsetCache::populate(&self.ctx, &self.halo_elements, snap)?;
-        self.check_combined_face_traction_and_thermal(&cache)?;
         self.check_mechanical_only(&cache)
             .map_err(FractureError::MechanicalOnlyViolation)?;
 
@@ -590,8 +589,6 @@ impl PreparedDomain {
                 }
             }
         }
-
-        self.check_combined_face_traction_and_thermal(cache)?;
 
         struct J7J8Storage<'a> {
             baseline: Option<&'a InitialStateBaseline>,
@@ -816,40 +813,6 @@ impl PreparedDomain {
         })
     }
 
-    fn check_combined_face_traction_and_thermal(&self, cache: &DomainSubsetCache) -> Result<()> {
-        let load_factor = cache.load_factor();
-        for (&elem_label, cf_indices) in &self.crack_faces_by_elem {
-            let Some(pts) = cache.gauss_points(elem_label) else {
-                continue;
-            };
-            let active = cf_indices.iter().any(|&idx| {
-                let cf = &self.ctx.crack_faces[idx];
-                if cf.schedule.evaluate(load_factor).abs() == 0.0 {
-                    return false;
-                }
-                match &cf.traction {
-                    TractionSpec::UniformPressure(p) => *p != 0.0,
-                    TractionSpec::UniformTraction(t) => *t != [0.0; 3],
-                    TractionSpec::Field(_) => true,
-                }
-            });
-            if !active {
-                continue;
-            }
-            let max_th = pts
-                .iter()
-                .map(|gp| max_norm_inf(&gp.eps_thermal))
-                .fold(0.0_f64, f64::max);
-            if max_th > 1.0e-12 {
-                return Err(FractureError::CombinedFaceTractionAndThermal {
-                    elem_label,
-                    max_thermal_strain: max_th,
-                });
-            }
-        }
-        Ok(())
-    }
-
     fn check_mechanical_only(
         &self,
         cache: &DomainSubsetCache,
@@ -881,9 +844,17 @@ impl PreparedDomain {
                 ..
             }
         );
+        let plasticity_active = max_plastic_strain > 1.0e-12
+            || max_w_plastic_0 > 1.0e-12 * max_domain_w_elastic.max(f64::EPSILON);
+        let finite_strain_active = self.config.kinematics == KinematicsMode::FiniteStrain;
+        let initial_state_j7_j8_active = matches!(
+            self.config.residual,
+            ResidualFormulation::InitialStateJ7J8 { .. }
+        );
 
-        let violated = max_plastic_strain > 1.0e-12
-            || max_w_plastic_0 > 1.0e-12 * max_domain_w_elastic.max(f64::EPSILON)
+        let violated = plasticity_active
+            || finite_strain_active
+            || initial_state_j7_j8_active
             || max_thermal_strain > 1.0e-12
             || max_initial_eigenstrain > 1.0e-12
             || initial_stress_active
@@ -897,6 +868,9 @@ impl PreparedDomain {
                 max_initial_eigenstrain,
                 initial_stress_active,
                 baseline_present,
+                plasticity_active,
+                finite_strain_active,
+                initial_state_j7_j8_active,
             })
         } else {
             Ok(())
@@ -1184,7 +1158,7 @@ mod tests {
     fn mechanical_only_and_combined_face_thermal_guards() -> Result<()> {
         use crate::snapshot::analytical::AnalyticalSnapshot;
         use crate::snapshot::baseline::InitialStateBaseline;
-        use crate::snapshot::context::{CrackFaceLoad, LoadSchedule};
+        use crate::snapshot::context::{CrackFaceLoad, LoadSchedule, TractionSpec};
         use fem::snapshot::GaussPointData;
 
         let ctx_base = two_ring_hex8_ctx(200_000.0);
@@ -1262,13 +1236,15 @@ mod tests {
             Err(FractureError::MechanicalOnlyViolation(_))
         ));
 
-        // CombinedFaceTractionAndThermal
+        // Combined small-strain crack-face traction + thermal strain is permitted in evaluate_j
+        // (evaluate_interaction still blocks thermal strain until Stage 3)
         let mut ctx_cf = ctx_base.clone();
         ctx_cf.crack_faces.push(CrackFaceLoad {
             elem_label: 1,
             face_idx: 2,
             traction: TractionSpec::UniformPressure(10.0),
             schedule: LoadSchedule::GlobalLoadFactor,
+            kinematics: crate::FaceLoadKinematics::ReferenceDead,
         });
         let dom_cf = PreparedDomain::new(&ctx_cf, cfg.clone())?;
         let snap_th = AnalyticalSnapshot::from_fields(
@@ -1282,13 +1258,10 @@ mod tests {
             },
             |_| [0.0; 3],
         )?;
-        assert!(matches!(
-            dom_cf.evaluate_j(&snap_th, StepMetadata { step_index: 0 }),
-            Err(FractureError::CombinedFaceTractionAndThermal { elem_label: 1, .. })
-        ));
+        assert!(dom_cf.evaluate_j(&snap_th, StepMetadata { step_index: 0 }).is_ok());
         assert!(matches!(
             dom_cf.evaluate_interaction(&snap_th, StepMetadata { step_index: 0 }),
-            Err(FractureError::CombinedFaceTractionAndThermal { elem_label: 1, .. })
+            Err(FractureError::MechanicalOnlyViolation(_))
         ));
 
         // FiniteStrain evaluate_j succeeds on clean snapshot; evaluate_interaction and evaluate_all reject

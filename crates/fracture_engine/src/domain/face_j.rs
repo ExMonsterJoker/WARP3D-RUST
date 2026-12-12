@@ -228,7 +228,10 @@ mod tests {
     use super::*;
     use crate::frame::front::{DEFAULT_BOX_TOL_RELAT, FrontOrder, SymmetryPlane};
     use crate::snapshot::analytical::AnalyticalSnapshot;
-    use crate::snapshot::context::{CrackFaceLoad, ElementEntry, FaceTractionField, LoadSchedule, TractionSpec};
+    use crate::snapshot::context::{
+        CrackFaceLoad, ElementEntry, FaceLoadKinematics, FaceTractionField, LoadSchedule,
+        TractionSpec,
+    };
     use fem::quadrature::Rule;
     use fem::shape::HEX_CORNERS;
     use fem::snapshot::GaussPointData;
@@ -311,6 +314,7 @@ mod tests {
             face_idx,
             traction,
             schedule: LoadSchedule::GlobalLoadFactor,
+            kinematics: FaceLoadKinematics::ReferenceDead,
         });
         ctx
     }

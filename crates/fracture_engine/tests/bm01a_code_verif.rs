@@ -1053,6 +1053,7 @@ fn bm01a_face_traction_j_face_i_face_and_guards() {
                     face_idx: fi,
                     traction: TractionSpec::UniformPressure(10.0),
                     schedule: LoadSchedule::GlobalLoadFactor,
+                    kinematics: fracture_engine::FaceLoadKinematics::ReferenceDead,
                 });
             }
         }
@@ -1103,16 +1104,13 @@ fn bm01a_face_traction_j_face_i_face_and_guards() {
         Err(FractureError::UnsupportedTangentialTractionInTStress { .. })
     ));
 
-    // CombinedFaceTractionAndThermal guard
+    // Combined small-strain crack-face traction + thermal strain is now permitted in evaluate_j
     let mut snap_th = snap;
     let first_cf_el = fix.ctx.crack_faces[0].elem_label;
     let mut pts = snap_th.element_gauss_points(first_cf_el).unwrap();
     pts[0].eps_thermal[0] = 1.0e-5;
     snap_th.insert_element(first_cf_el, pts);
-    assert!(matches!(
-        dom.evaluate_j(&snap_th, StepMetadata { step_index: 0 }),
-        Err(FractureError::CombinedFaceTractionAndThermal { .. })
-    ));
+    assert!(dom.evaluate_j(&snap_th, StepMetadata { step_index: 0 }).is_ok());
 }
 
 #[test]

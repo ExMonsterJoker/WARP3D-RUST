@@ -259,7 +259,9 @@ mod tests {
     use super::*;
     use crate::frame::front::{DEFAULT_BOX_TOL_RELAT, FrontOrder, SymmetryPlane};
     use crate::snapshot::analytical::AnalyticalSnapshot;
-    use crate::snapshot::context::{CrackFaceLoad, ElementEntry, LoadSchedule, TractionSpec};
+    use crate::snapshot::context::{
+        CrackFaceLoad, ElementEntry, FaceLoadKinematics, LoadSchedule, TractionSpec,
+    };
     use fem::quadrature::Rule;
     use fem::snapshot::GaussPointData;
     use model::ElementKind;
@@ -320,6 +322,7 @@ mod tests {
             face_idx: 2,
             traction: TractionSpec::UniformPressure(p0),
             schedule: LoadSchedule::GlobalLoadFactor,
+            kinematics: FaceLoadKinematics::ReferenceDead,
         });
         let snap = AnalyticalSnapshot::from_fields(
             &ctx,
