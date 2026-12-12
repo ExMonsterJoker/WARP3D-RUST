@@ -520,6 +520,48 @@ fn phase1b_benchmark_table() -> Vec<BenchmarkEntry> {
             ),
             status: "PASS",
         },
+        BenchmarkEntry {
+            id: "BM-01a-L1B",
+            title: "Curved-Front Thermoelastic & Eigenstrain Interaction Integrals (i_therm + i_init)",
+            tier: "Tier 1",
+            test_target: "crates/fracture_engine/tests/bm01a_code_verif.rs",
+            acceptance_criteria: "K_I/K_II/K_III < 1%, T_11 < 2%, J vs J_from_K < 1%, Rings 2..=5 < 1%, 0-ULP bit-identity",
+            qualification_metrics: vec![],
+            mesh_fixtures: vec![],
+            warp3d_golden_fixtures: vec![],
+            doc06_category_notes: Some(
+                "Layer 1B Stage 3/4: Moving-triad eigenstrain interaction integrals with FrontEigenstrain T_11/T_33 subtraction and per-source InteractionRingTerms attribution.",
+            ),
+            status: "PASS",
+        },
+        BenchmarkEntry {
+            id: "BM-04-L1B",
+            title: "Combined Small-Strain Crack-Face Pressure & Thermal Shock (SECP a/W=0.2)",
+            tier: "Tier 2",
+            test_target: "crates/fracture_engine/tests/bm04_thermal.rs",
+            acceptance_criteria: "Rings 2..=5 spread < 1.0%, J vs J_from_K < 1%, K_I vs K_J < 1%, i_therm & i_face populated",
+            qualification_metrics: vec![],
+            mesh_fixtures: vec![],
+            warp3d_golden_fixtures: vec![],
+            doc06_category_notes: Some(
+                "Layer 1B Stage 3/4: Combined thermal shock + crack-face pressure via evaluate_all() without CombinedFaceTractionAndThermal guard.",
+            ),
+            status: "PASS",
+        },
+        BenchmarkEntry {
+            id: "BM-06-L1B",
+            title: "Finite-Strain Crack-Face Tractions (ReferenceDead & DeformedFollower Nanson Pullback)",
+            tier: "Tier 3",
+            test_target: "crates/fracture_engine/tests/bm06_epfm.rs",
+            acceptance_criteria: "Outer-ring spread < 1.5% under nlgeom=true; evaluate_all() degrades interaction to Inapplicable(FiniteStrain)",
+            qualification_metrics: vec![],
+            mesh_fixtures: vec![],
+            warp3d_golden_fixtures: vec![],
+            doc06_category_notes: Some(
+                "Layer 1B Stage 2: Nominal PK1 traction pullback on deformed crack faces; scalar-pressure DeformedFollower enforced in FractureContext::validate().",
+            ),
+            status: "PASS",
+        },
     ]
 }
 

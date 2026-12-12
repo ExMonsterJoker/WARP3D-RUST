@@ -6,12 +6,13 @@ use fem::snapshot::GaussPointSnapshot;
 use serde::{Deserialize, Serialize};
 
 use crate::assemble::{
-    assemble_station_interaction, assemble_station_j, effective_modulus, symmetry_factor,
+    assemble_station_interaction, assemble_station_j, compute_front_eigenstrain,
+    effective_modulus, symmetry_factor,
 };
 use crate::domain::extrap::{
     extrapolate_scalar_halo, extrapolate_small_strain_halo, extrapolate_voigt6_halo,
 };
-use crate::domain::face_j::evaluate_small_strain_j_face_bar;
+use crate::domain::face_j::evaluate_j_face_bar;
 use crate::domain::j_integral::{
     J7J8Inputs, evaluate_finite_strain_j_mech_bar, evaluate_small_strain_j_volume_bar,
 };
@@ -33,6 +34,15 @@ use crate::result::{
 use crate::snapshot::baseline::InitialStateBaseline;
 use crate::snapshot::context::{DomainSubsetCache, FractureContext};
 use crate::{FiniteStrainConflict, FractureError, MechanicalOnlyDiagnostic, Result};
+
+const ACTIVE_FIELD_TOL: f64 = 1.0e-12;
+
+struct HaloEigenstrains {
+    max_thermal: f64,
+    max_initial: f64,
+    nodal_eps_thermal: Option<BTreeMap<u32, [f64; 6]>>,
+    nodal_eps_initial: Option<BTreeMap<u32, [f64; 6]>>,
+}
 
 /// Mutually exclusive residual-stress formulation for domain `J` (`dielem_a.f`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,11 +166,6 @@ impl PreparedDomain {
 
         // Static FiniteStrain exclusions
         if config.kinematics == KinematicsMode::FiniteStrain {
-            if !ctx.crack_faces.is_empty() {
-                return Err(FractureError::UnsupportedFiniteStrainCombination(
-                    FiniteStrainConflict::CrackFaceTractions,
-                ));
-            }
             match config.residual {
                 ResidualFormulation::EigenstrainGradient { .. } => {
                     return Err(FractureError::UnsupportedFiniteStrainCombination(
@@ -405,7 +410,8 @@ impl PreparedDomain {
         self.evaluate_j_with_cache(&cache, meta)
     }
 
-    /// Evaluate mechanical-only two-state interaction integrals (`K_I, K_II, K_III, T_11, T_33`).
+    /// Evaluate small-strain two-state interaction integrals (`K_I, K_II, K_III, T_11, T_33`),
+    /// including thermoelastic and eigenstrain contributions when enabled.
     pub fn evaluate_interaction(
         &self,
         snap: &dyn GaussPointSnapshot,
@@ -420,51 +426,19 @@ impl PreparedDomain {
         self.check_mechanical_only(&cache)
             .map_err(FractureError::MechanicalOnlyViolation)?;
 
-        let sym = symmetry_factor(self.config.symmetry);
+        let want_j_init = matches!(
+            self.config.residual,
+            ResidualFormulation::EigenstrainGradient {
+                include_j_init: true
+            }
+        );
+        let eig = self.prepare_halo_eigenstrains(&cache, self.config.include_j_therm, want_j_init)?;
+        self.check_interaction_eigenstrain_consistency(&eig)?;
+
         let mut station_results = Vec::with_capacity(self.stations.len());
         for st in &self.stations {
             let e33 = compute_e33(&self.ctx, &cache, &self.front, &st.active_segments)?;
-            let mut ring_numbers = Vec::new();
-            let mut i_bars = Vec::new();
-            let mut a_qs = Vec::new();
-
-            for (idx, plan) in st.ring_plans.iter().enumerate() {
-                if plan.ring < self.config.min_ring || plan.ring > self.config.max_ring {
-                    continue;
-                }
-                let i_bar = evaluate_interaction_bar(
-                    &self.ctx,
-                    &cache,
-                    &st.triad,
-                    &self.front,
-                    &st.curvature,
-                    &st.front_local_segments,
-                    plan,
-                    &st.ring1_elements,
-                    st.front_q_order,
-                    self.young,
-                    self.poisson,
-                    self.config.plane_constraint,
-                    &self.crack_faces_by_elem,
-                )?;
-                ring_numbers.push(plan.ring);
-                i_bars.push(i_bar);
-                a_qs.push(st.a_qs[idx]);
-            }
-
-            let int_res = assemble_station_interaction(
-                &ring_numbers,
-                &i_bars,
-                &a_qs,
-                sym,
-                self.config.symmetry,
-                self.young,
-                self.poisson,
-                self.config.plane_constraint,
-                e33,
-                self.config.summary_ring_range,
-                None,
-            );
+            let int_res = self.evaluate_station_interaction(&cache, st, e33, &eig, None)?;
 
             station_results.push(StationResult {
                 station_index: st.station_index,
@@ -494,19 +468,14 @@ impl PreparedDomain {
         })
     }
 
-    /// Evaluate domain `J` and (when mechanical-only holds) interaction integrals in a single cache pass.
+    /// Evaluate domain `J` and (when interaction-eligible) interaction integrals in a single cache pass.
     pub fn evaluate_all(
         &self,
         snap: &dyn GaussPointSnapshot,
         meta: StepMetadata,
     ) -> Result<FractureStepResult> {
-        if self.config.kinematics == KinematicsMode::FiniteStrain {
-            return Err(FractureError::UnsupportedFiniteStrainCombination(
-                FiniteStrainConflict::InteractionIntegral,
-            ));
-        }
         let cache = DomainSubsetCache::populate(&self.ctx, &self.halo_elements, snap)?;
-        let mut step_res = self.evaluate_j_with_cache(&cache, meta)?;
+        let (mut step_res, eig) = self.evaluate_j_with_cache_inner(&cache, meta)?;
 
         match self.check_mechanical_only(&cache) {
             Err(diag) => {
@@ -515,49 +484,15 @@ impl PreparedDomain {
                 }
             }
             Ok(()) => {
-                let sym = symmetry_factor(self.config.symmetry);
+                self.check_interaction_eigenstrain_consistency(&eig)?;
                 for (st_prep, st_res) in self.stations.iter().zip(&mut step_res.stations) {
-                    let mut ring_numbers = Vec::new();
-                    let mut i_bars = Vec::new();
-                    let mut a_qs = Vec::new();
-
-                    for (idx, plan) in st_prep.ring_plans.iter().enumerate() {
-                        if plan.ring < self.config.min_ring || plan.ring > self.config.max_ring {
-                            continue;
-                        }
-                        let i_bar = evaluate_interaction_bar(
-                            &self.ctx,
-                            &cache,
-                            &st_prep.triad,
-                            &self.front,
-                            &st_prep.curvature,
-                            &st_prep.front_local_segments,
-                            plan,
-                            &st_prep.ring1_elements,
-                            st_prep.front_q_order,
-                            self.young,
-                            self.poisson,
-                            self.config.plane_constraint,
-                            &self.crack_faces_by_elem,
-                        )?;
-                        ring_numbers.push(plan.ring);
-                        i_bars.push(i_bar);
-                        a_qs.push(st_prep.a_qs[idx]);
-                    }
-
-                    let int_res = assemble_station_interaction(
-                        &ring_numbers,
-                        &i_bars,
-                        &a_qs,
-                        sym,
-                        self.config.symmetry,
-                        self.young,
-                        self.poisson,
-                        self.config.plane_constraint,
+                    let int_res = self.evaluate_station_interaction(
+                        &cache,
+                        st_prep,
                         st_res.e33,
-                        self.config.summary_ring_range,
+                        &eig,
                         Some(st_res.j_mean),
-                    );
+                    )?;
                     st_res.interaction = InteractionOutcome::Computed(int_res);
                 }
             }
@@ -566,30 +501,171 @@ impl PreparedDomain {
         Ok(step_res)
     }
 
-    fn evaluate_j_with_cache(
+    fn evaluate_station_interaction(
         &self,
         cache: &DomainSubsetCache,
-        meta: StepMetadata,
-    ) -> Result<FractureStepResult> {
-        if self.config.kinematics == KinematicsMode::FiniteStrain {
-            for elem_label in cache.element_labels() {
-                if let Some(pts) = cache.gauss_points(elem_label) {
-                    for gp in pts {
-                        if max_norm_inf(&gp.eps_thermal) > 1.0e-12 {
-                            return Err(FractureError::UnsupportedFiniteStrainCombination(
-                                FiniteStrainConflict::ActiveThermalStrain,
-                            ));
-                        }
-                        if max_norm_inf(&gp.eps_initial) > 1.0e-12 {
-                            return Err(FractureError::UnsupportedFiniteStrainCombination(
-                                FiniteStrainConflict::ActiveInitialEigenstrain,
-                            ));
-                        }
+        st: &PreparedStation,
+        e33: f64,
+        eig: &HaloEigenstrains,
+        j_mean_opt: Option<f64>,
+    ) -> Result<crate::result::InteractionStationResult> {
+        let sym = symmetry_factor(self.config.symmetry);
+        let front_eigenstrain = compute_front_eigenstrain(
+            &self.ctx,
+            &self.front,
+            &st.active_segments,
+            &st.triad,
+            eig.nodal_eps_thermal.as_ref(),
+            eig.nodal_eps_initial.as_ref(),
+        )?;
+        let mut ring_numbers = Vec::new();
+        let mut i_bars = Vec::new();
+        let mut a_qs = Vec::new();
+
+        for (idx, plan) in st.ring_plans.iter().enumerate() {
+            if plan.ring < self.config.min_ring || plan.ring > self.config.max_ring {
+                continue;
+            }
+            let i_bar = evaluate_interaction_bar(
+                &self.ctx,
+                cache,
+                &st.triad,
+                &self.front,
+                &st.curvature,
+                &st.front_local_segments,
+                plan,
+                &st.ring1_elements,
+                st.front_q_order,
+                self.young,
+                self.poisson,
+                self.config.plane_constraint,
+                &self.crack_faces_by_elem,
+                eig.nodal_eps_thermal.as_ref(),
+                eig.nodal_eps_initial.as_ref(),
+            )?;
+            ring_numbers.push(plan.ring);
+            i_bars.push(i_bar);
+            a_qs.push(st.a_qs[idx]);
+        }
+
+        Ok(assemble_station_interaction(
+            &ring_numbers,
+            &i_bars,
+            &a_qs,
+            sym,
+            self.config.symmetry,
+            self.young,
+            self.poisson,
+            self.config.plane_constraint,
+            e33,
+            front_eigenstrain,
+            self.config.summary_ring_range,
+            j_mean_opt,
+        ))
+    }
+
+    fn prepare_halo_eigenstrains(
+        &self,
+        cache: &DomainSubsetCache,
+        want_j_therm: bool,
+        want_j_init: bool,
+    ) -> Result<HaloEigenstrains> {
+        let mut max_thermal = 0.0_f64;
+        let mut max_initial = 0.0_f64;
+        let mut has_nonzero_thermal = false;
+        let mut has_nonzero_initial = false;
+
+        for elem_label in cache.element_labels() {
+            if let Some(pts) = cache.gauss_points(elem_label) {
+                for gp in pts {
+                    max_thermal = max_thermal.max(max_norm_inf(&gp.eps_thermal));
+                    max_initial = max_initial.max(max_norm_inf(&gp.eps_initial));
+                    if want_j_therm && !has_nonzero_thermal && gp.eps_thermal.iter().any(|&c| c != 0.0) {
+                        has_nonzero_thermal = true;
+                    }
+                    if want_j_init && !has_nonzero_initial && gp.eps_initial.iter().any(|&c| c != 0.0) {
+                        has_nonzero_initial = true;
                     }
                 }
             }
         }
 
+        let nodal_eps_thermal = if want_j_therm && has_nonzero_thermal {
+            Some(extrapolate_voigt6_halo(&self.ctx, &self.halo_elements, |el, g| {
+                cache
+                    .gauss_points(el)
+                    .and_then(|pts| pts.get(g))
+                    .map(|gp| gp.eps_thermal)
+                    .ok_or_else(|| {
+                        FractureError::InvalidInput(format!(
+                            "cache missing Gauss point {g} for element {el}"
+                        ))
+                    })
+            })?)
+        } else {
+            None
+        };
+
+        let nodal_eps_initial = if want_j_init && has_nonzero_initial {
+            Some(extrapolate_voigt6_halo(&self.ctx, &self.halo_elements, |el, g| {
+                cache
+                    .gauss_points(el)
+                    .and_then(|pts| pts.get(g))
+                    .map(|gp| gp.eps_initial)
+                    .ok_or_else(|| {
+                        FractureError::InvalidInput(format!(
+                            "cache missing Gauss point {g} for element {el}"
+                        ))
+                    })
+            })?)
+        } else {
+            None
+        };
+
+        Ok(HaloEigenstrains {
+            max_thermal,
+            max_initial,
+            nodal_eps_thermal,
+            nodal_eps_initial,
+        })
+    }
+
+    fn check_interaction_eigenstrain_consistency(&self, eig: &HaloEigenstrains) -> Result<()> {
+        if eig.max_thermal > ACTIVE_FIELD_TOL && !self.config.include_j_therm {
+            return Err(FractureError::InvalidInput(
+                "interaction integral requires include_j_therm == true when active thermal strain is present"
+                    .to_string(),
+            ));
+        }
+        if eig.max_initial > ACTIVE_FIELD_TOL
+            && !matches!(
+                self.config.residual,
+                ResidualFormulation::EigenstrainGradient {
+                    include_j_init: true
+                }
+            )
+        {
+            return Err(FractureError::InvalidInput(
+                "interaction integral requires ResidualFormulation::EigenstrainGradient { include_j_init: true } when active initial eigenstrain is present"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn evaluate_j_with_cache(
+        &self,
+        cache: &DomainSubsetCache,
+        meta: StepMetadata,
+    ) -> Result<FractureStepResult> {
+        self.evaluate_j_with_cache_inner(cache, meta).map(|(res, _)| res)
+    }
+
+    fn evaluate_j_with_cache_inner(
+        &self,
+        cache: &DomainSubsetCache,
+        meta: StepMetadata,
+    ) -> Result<(FractureStepResult, HaloEigenstrains)> {
         struct J7J8Storage<'a> {
             baseline: Option<&'a InitialStateBaseline>,
             nodal_w_eff: BTreeMap<u32, f64>,
@@ -653,6 +729,19 @@ impl PreparedDomain {
             }
             ResidualFormulation::None => (self.config.include_j_therm, false),
         };
+        let eig = self.prepare_halo_eigenstrains(cache, want_j_therm, want_j_init)?;
+        if self.config.kinematics == KinematicsMode::FiniteStrain {
+            if eig.max_thermal > ACTIVE_FIELD_TOL {
+                return Err(FractureError::UnsupportedFiniteStrainCombination(
+                    FiniteStrainConflict::ActiveThermalStrain,
+                ));
+            }
+            if eig.max_initial > ACTIVE_FIELD_TOL {
+                return Err(FractureError::UnsupportedFiniteStrainCombination(
+                    FiniteStrainConflict::ActiveInitialEigenstrain,
+                ));
+            }
+        }
         let j7_j8_inputs = j78_storage.as_ref().map(|s| J7J8Inputs {
             baseline: s.baseline,
             nodal_w_eff: &s.nodal_w_eff,
@@ -661,54 +750,8 @@ impl PreparedDomain {
             front_elements: &self.front_elements,
         });
 
-        let mut has_nonzero_thermal = false;
-        let mut has_nonzero_initial = false;
-        if want_j_therm || want_j_init {
-            for elem_label in cache.element_labels() {
-                if let Some(pts) = cache.gauss_points(elem_label) {
-                    for gp in pts {
-                        if want_j_therm && !has_nonzero_thermal && gp.eps_thermal.iter().any(|&c| c != 0.0) {
-                            has_nonzero_thermal = true;
-                        }
-                        if want_j_init && !has_nonzero_initial && gp.eps_initial.iter().any(|&c| c != 0.0) {
-                            has_nonzero_initial = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        let nodal_eps_thermal = if want_j_therm && has_nonzero_thermal {
-            Some(extrapolate_voigt6_halo(&self.ctx, &self.halo_elements, |el, g| {
-                cache
-                    .gauss_points(el)
-                    .and_then(|pts| pts.get(g))
-                    .map(|gp| gp.eps_thermal)
-                    .ok_or_else(|| {
-                        FractureError::InvalidInput(format!(
-                            "cache missing Gauss point {g} for element {el}"
-                        ))
-                    })
-            })?)
-        } else {
-            None
-        };
-
-        let nodal_eps_initial = if want_j_init && has_nonzero_initial {
-            Some(extrapolate_voigt6_halo(&self.ctx, &self.halo_elements, |el, g| {
-                cache
-                    .gauss_points(el)
-                    .and_then(|pts| pts.get(g))
-                    .map(|gp| gp.eps_initial)
-                    .ok_or_else(|| {
-                        FractureError::InvalidInput(format!(
-                            "cache missing Gauss point {g} for element {el}"
-                        ))
-                    })
-            })?)
-        } else {
-            None
-        };
+        let nodal_eps_thermal = eig.nodal_eps_thermal.as_ref();
+        let nodal_eps_initial = eig.nodal_eps_initial.as_ref();
 
         let sym = symmetry_factor(self.config.symmetry);
         let e_eff = effective_modulus(self.young, self.poisson, self.config.plane_constraint);
@@ -738,13 +781,26 @@ impl PreparedDomain {
                             &st.ring1_elements,
                             st.front_q_order,
                         )?;
+                        let j_face_bar = evaluate_j_face_bar(
+                            &self.ctx,
+                            cache,
+                            &st.triad,
+                            &self.front,
+                            &st.curvature,
+                            &st.front_local_segments,
+                            plan,
+                            &st.ring1_elements,
+                            st.front_q_order,
+                            &self.crack_faces_by_elem,
+                            KinematicsMode::FiniteStrain,
+                        )?;
                         (
                             crate::domain::SmallStrainVolumeJBar {
                                 j_mech_bar,
                                 j_therm_bar: 0.0,
                                 j_init_bar: 0.0,
                             },
-                            0.0,
+                            j_face_bar,
                         )
                     }
                     KinematicsMode::SmallStrain => {
@@ -758,11 +814,11 @@ impl PreparedDomain {
                             plan,
                             &st.ring1_elements,
                             st.front_q_order,
-                            nodal_eps_thermal.as_ref(),
-                            nodal_eps_initial.as_ref(),
+                            nodal_eps_thermal,
+                            nodal_eps_initial,
                             j7_j8_inputs.as_ref(),
                         )?;
-                        let j_face_bar = evaluate_small_strain_j_face_bar(
+                        let j_face_bar = evaluate_j_face_bar(
                             &self.ctx,
                             cache,
                             &st.triad,
@@ -773,6 +829,7 @@ impl PreparedDomain {
                             &st.ring1_elements,
                             st.front_q_order,
                             &self.crack_faces_by_elem,
+                            KinematicsMode::SmallStrain,
                         )?;
                         (j_vol, j_face_bar)
                     }
@@ -801,16 +858,19 @@ impl PreparedDomain {
             ));
         }
 
-        Ok(FractureStepResult {
-            schema_version: RESULT_SCHEMA_VERSION,
-            step_index: meta.step_index,
-            increment: cache.increment(),
-            load_factor: cache.load_factor(),
-            kinematics_mode: self.config.kinematics,
-            plane_constraint: self.config.plane_constraint,
-            summary_ring_range: self.config.summary_ring_range,
-            stations: station_results,
-        })
+        Ok((
+            FractureStepResult {
+                schema_version: RESULT_SCHEMA_VERSION,
+                step_index: meta.step_index,
+                increment: cache.increment(),
+                load_factor: cache.load_factor(),
+                kinematics_mode: self.config.kinematics,
+                plane_constraint: self.config.plane_constraint,
+                summary_ring_range: self.config.summary_ring_range,
+                stations: station_results,
+            },
+            eig,
+        ))
     }
 
     fn check_mechanical_only(
@@ -855,8 +915,6 @@ impl PreparedDomain {
         let violated = plasticity_active
             || finite_strain_active
             || initial_state_j7_j8_active
-            || max_thermal_strain > 1.0e-12
-            || max_initial_eigenstrain > 1.0e-12
             || initial_stress_active
             || baseline_present;
 
@@ -1181,19 +1239,18 @@ mod tests {
             eps_initial: [0.0; 6],
         };
 
-        // 1-4: plastic_strain, w_plastic_0, eps_thermal, eps_initial
-        for case in 0..4 {
+        // 1-2: plastic_strain, w_plastic_0 still block interaction integrals
+        for case in 0..2 {
             let snap = AnalyticalSnapshot::from_fields(
                 &ctx_base,
                 1.0,
                 1,
                 |xyz| {
                     let mut gp = zero_gp(xyz);
-                    match case {
-                        0 => gp.plastic_strain = 1.0e-6,
-                        1 => gp.w_plastic_0 = 1.0e-6,
-                        2 => gp.eps_thermal[0] = 1.0e-6,
-                        _ => gp.eps_initial[0] = 1.0e-6,
+                    if case == 0 {
+                        gp.plastic_strain = 1.0e-6;
+                    } else {
+                        gp.w_plastic_0 = 1.0e-6;
                     }
                     gp
                 },
@@ -1207,6 +1264,67 @@ mod tests {
                 InteractionOutcome::Inapplicable(_)
             ));
         }
+
+        // 3: eps_thermal allowed when include_j_therm == true; fails fast with InvalidInput when false
+        let snap_therm = AnalyticalSnapshot::from_fields(
+            &ctx_base,
+            1.0,
+            1,
+            |xyz| {
+                let mut gp = zero_gp(xyz);
+                gp.eps_thermal[0] = 1.0e-6;
+                gp
+            },
+            |_| [0.0; 3],
+        )?;
+        let res_th = dom.evaluate_all(&snap_therm, StepMetadata { step_index: 0 })?;
+        assert!(matches!(
+            res_th.stations[0].interaction,
+            InteractionOutcome::Computed(_)
+        ));
+        let mut cfg_no_th = cfg.clone();
+        cfg_no_th.include_j_therm = false;
+        let dom_no_th = PreparedDomain::new(&ctx_base, cfg_no_th)?;
+        assert!(matches!(
+            dom_no_th.evaluate_interaction(&snap_therm, StepMetadata { step_index: 0 }),
+            Err(FractureError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            dom_no_th.evaluate_all(&snap_therm, StepMetadata { step_index: 0 }),
+            Err(FractureError::InvalidInput(_))
+        ));
+
+        // 4: eps_initial fails fast under ResidualFormulation::None; succeeds under EigenstrainGradient { include_j_init: true }
+        let snap_init = AnalyticalSnapshot::from_fields(
+            &ctx_base,
+            1.0,
+            1,
+            |xyz| {
+                let mut gp = zero_gp(xyz);
+                gp.eps_initial[0] = 1.0e-6;
+                gp
+            },
+            |_| [0.0; 3],
+        )?;
+        assert!(matches!(
+            dom.evaluate_interaction(&snap_init, StepMetadata { step_index: 0 }),
+            Err(FractureError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            dom.evaluate_all(&snap_init, StepMetadata { step_index: 0 }),
+            Err(FractureError::InvalidInput(_))
+        ));
+        let mut cfg_init_grad = cfg.clone();
+        cfg_init_grad.residual = ResidualFormulation::EigenstrainGradient {
+            include_j_init: true,
+        };
+        let dom_init_grad = PreparedDomain::new(&ctx_base, cfg_init_grad)?;
+        let res_init_grad =
+            dom_init_grad.evaluate_all(&snap_init, StepMetadata { step_index: 0 })?;
+        assert!(matches!(
+            res_init_grad.stations[0].interaction,
+            InteractionOutcome::Computed(_)
+        ));
 
         // 5: initial_stress_active
         let mut ctx_init = ctx_base.clone();
@@ -1236,8 +1354,7 @@ mod tests {
             Err(FractureError::MechanicalOnlyViolation(_))
         ));
 
-        // Combined small-strain crack-face traction + thermal strain is permitted in evaluate_j
-        // (evaluate_interaction still blocks thermal strain until Stage 3)
+        // Combined small-strain crack-face traction + thermal strain is permitted in both evaluate_j and evaluate_interaction
         let mut ctx_cf = ctx_base.clone();
         ctx_cf.crack_faces.push(CrackFaceLoad {
             elem_label: 1,
@@ -1259,12 +1376,14 @@ mod tests {
             |_| [0.0; 3],
         )?;
         assert!(dom_cf.evaluate_j(&snap_th, StepMetadata { step_index: 0 }).is_ok());
+        let cf_int = dom_cf.evaluate_interaction(&snap_th, StepMetadata { step_index: 0 })?;
         assert!(matches!(
-            dom_cf.evaluate_interaction(&snap_th, StepMetadata { step_index: 0 }),
-            Err(FractureError::MechanicalOnlyViolation(_))
+            cf_int.stations[0].interaction,
+            InteractionOutcome::Computed(ref r) if r.rings.iter().all(|ring| ring.i_face.is_some())
         ));
 
-        // FiniteStrain evaluate_j succeeds on clean snapshot; evaluate_interaction and evaluate_all reject
+        // FiniteStrain evaluate_j succeeds on clean snapshot; evaluate_interaction rejects;
+        // evaluate_all degrades interaction to Inapplicable(finite_strain_active: true).
         let mut cfg_fs = cfg;
         cfg_fs.kinematics = KinematicsMode::FiniteStrain;
         let dom_fs = PreparedDomain::new(&ctx_base, cfg_fs)?;
@@ -1275,12 +1394,11 @@ mod tests {
                 FiniteStrainConflict::InteractionIntegral
             ))
         ));
-        assert!(matches!(
-            dom_fs.evaluate_all(&snap_clean, StepMetadata { step_index: 0 }),
-            Err(FractureError::UnsupportedFiniteStrainCombination(
-                FiniteStrainConflict::InteractionIntegral
-            ))
-        ));
+        let fs_all = dom_fs.evaluate_all(&snap_clean, StepMetadata { step_index: 0 })?;
+        assert!(fs_all.stations.iter().all(|s| matches!(
+            &s.interaction,
+            InteractionOutcome::Inapplicable(diag) if diag.finite_strain_active
+        )));
 
         Ok(())
     }
@@ -1427,6 +1545,140 @@ mod tests {
             .evaluate_j(&snap, StepMetadata { step_index: 0 })?;
         assert_eq!(res_no_init.stations[0].rings[1].j_therm, r_on.j_therm);
         assert_eq!(res_no_init.stations[0].rings[1].j_init_or_j7_j8, 0.0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn unconstrained_uniform_thermal_expansion_yields_zero_k_and_t() -> Result<()> {
+        use crate::snapshot::analytical::AnalyticalSnapshot;
+        use fem::snapshot::GaussPointData;
+
+        // Minimal 2-ring symmetric half-space around crack tip (x=0, y=0):
+        // x in [-2, -1, 0, 1, 2], y in [0, 1, 2], z in [0, 1] (4x2x1 = 8 Hex8 elements).
+        let mut sym_ctx = FractureContext::default();
+        let node_id = |ix: u32, iy: u32, iz: u32| ix * 6 + iy * 2 + iz + 1;
+        for ix in 0..=4_u32 {
+            for iy in 0..=2_u32 {
+                for iz in 0..=1_u32 {
+                    sym_ctx.nodes.insert(
+                        node_id(ix, iy, iz),
+                        [ix as f64 - 2.0, iy as f64, iz as f64],
+                    );
+                }
+            }
+        }
+        let mut elem_id = 1_u32;
+        for ix in 0..4_u32 {
+            for iy in 0..2_u32 {
+                sym_ctx.elements.insert(
+                    elem_id,
+                    ElementEntry {
+                        kind: ElementKind::Hex8,
+                        nodes: vec![
+                            node_id(ix, iy, 0),
+                            node_id(ix + 1, iy, 0),
+                            node_id(ix + 1, iy + 1, 0),
+                            node_id(ix, iy + 1, 0),
+                            node_id(ix, iy, 1),
+                            node_id(ix + 1, iy, 1),
+                            node_id(ix + 1, iy + 1, 1),
+                            node_id(ix, iy + 1, 1),
+                        ],
+                        rule: Rule::Hex(2),
+                        young: 200_000.0,
+                        poisson: 0.3,
+                    },
+                );
+                elem_id += 1;
+            }
+        }
+
+        let eps_th = 1.2e-3;
+        let snap = AnalyticalSnapshot::from_fields(
+            &sym_ctx,
+            1.0,
+            1,
+            |xyz| GaussPointData {
+                xyz_ref: xyz,
+                f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                sigma: [0.0; 6],
+                w_elastic_0: 0.0,
+                w_plastic_0: 0.0,
+                plastic_strain: 0.0,
+                eps_thermal: [eps_th, eps_th, eps_th, 0.0, 0.0, 0.0],
+                eps_initial: [0.0; 6],
+            },
+            |xyz| [eps_th * xyz[0], eps_th * xyz[1], eps_th * xyz[2]],
+        )?;
+
+        for constraint in [PlaneConstraint::PlaneStrain, PlaneConstraint::PlaneStress] {
+            let cfg = DomainConfig {
+                front_nodes: vec![node_id(2, 0, 0), node_id(2, 0, 1)],
+                front_order: FrontOrder::Linear,
+                max_ring: 2,
+                summary_ring_range: (2, 2),
+                symmetry: SymmetryPlane::CrackPlaneX2,
+                plane_constraint: constraint,
+                ..DomainConfig::default()
+            };
+            let dom = PreparedDomain::new(&sym_ctx, cfg)?;
+            let res = dom.evaluate_all(&snap, StepMetadata { step_index: 0 })?;
+            for st in &res.stations {
+                assert!((st.e33 - eps_th).abs() < 1.0e-12);
+                let InteractionOutcome::Computed(ref int_res) = st.interaction else {
+                    return Err(FractureError::InvalidInput(
+                        "expected InteractionOutcome::Computed".to_string(),
+                    ));
+                };
+                // Without FrontEigenstrain subtraction, T_11 = T_33 ~ 342.9; with it, residual is
+                // purely coarse Hex(2) quadrature of the O(r^-1/2)/O(r^-1) aux fields (< 0.2% of E*eps_th).
+                assert!(int_res.k_i.abs() < 0.5, "k_i={}", int_res.k_i);
+                assert!(int_res.k_ii.abs() < 0.5, "k_ii={}", int_res.k_ii);
+                assert!(int_res.k_iii.abs() < 0.5, "k_iii={}", int_res.k_iii);
+                assert!(int_res.t_11.abs() < 0.5, "t_11={}", int_res.t_11);
+                assert!(int_res.t_33.abs() < 0.5, "t_33={}", int_res.t_33);
+            }
+        }
+
+        // Non-uniform thermal strain gradient populates i_mech/i_therm/i_init/i_face on rings.
+        let ctx = two_ring_hex8_ctx(200_000.0);
+        let snap_grad = AnalyticalSnapshot::from_fields(
+            &ctx,
+            1.0,
+            1,
+            |xyz| {
+                let e = eps_th * (1.0 + xyz[0]);
+                GaussPointData {
+                    xyz_ref: xyz,
+                    f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    sigma: [0.0; 6],
+                    w_elastic_0: 0.0,
+                    w_plastic_0: 0.0,
+                    plastic_strain: 0.0,
+                    eps_thermal: [e, e, e, 0.0, 0.0, 0.0],
+                    eps_initial: [0.0; 6],
+                }
+            },
+            |_| [0.0; 3],
+        )?;
+        let cfg_grad = DomainConfig {
+            front_nodes: vec![1, 2],
+            front_order: FrontOrder::Linear,
+            max_ring: 2,
+            summary_ring_range: (1, 2),
+            ..DomainConfig::default()
+        };
+        let dom_grad = PreparedDomain::new(&ctx, cfg_grad)?;
+        let res_grad = dom_grad.evaluate_interaction(&snap_grad, StepMetadata { step_index: 0 })?;
+        let InteractionOutcome::Computed(ref int_grad) = res_grad.stations[0].interaction else {
+            return Err(FractureError::InvalidInput(
+                "expected InteractionOutcome::Computed".to_string(),
+            ));
+        };
+        assert!(int_grad.rings.iter().any(|r| {
+            r.i_therm.is_some_and(|v| v.iter().any(|&x| x.abs() > 1.0e-12))
+        }));
 
         Ok(())
     }

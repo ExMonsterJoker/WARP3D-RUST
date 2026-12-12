@@ -18,8 +18,55 @@ use crate::result::PlaneConstraint;
 use crate::snapshot::context::{DomainSubsetCache, FractureContext};
 use crate::{FractureError, Result};
 
-/// Integrate unnormalized mechanical interaction integrals `I_bar` for
-/// `[ModeI, ModeII, ModeIII, TStress]` over `ring_plan.elements` plus any crack-face tractions.
+/// Unnormalized per-source interaction integrals `[ModeI, ModeII, ModeIII, TStress]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InteractionBarTerms {
+    pub i_mech_bar: [f64; 4],
+    pub i_therm_bar: [f64; 4],
+    pub i_init_bar: [f64; 4],
+    pub i_face_bar: [f64; 4],
+}
+
+fn collect_nodal_voigt6(
+    nodes: &[u32],
+    map: Option<&BTreeMap<u32, [f64; 6]>>,
+    field_name: &str,
+) -> Result<Option<Vec<[f64; 6]>>> {
+    let Some(map) = map else {
+        return Ok(None);
+    };
+    let mut v = Vec::with_capacity(nodes.len());
+    for &n in nodes {
+        v.push(map.get(&n).copied().ok_or_else(|| {
+            FractureError::InvalidInput(format!("missing nodal {field_name} for node {n}"))
+        })?);
+    }
+    Ok(Some(v))
+}
+
+fn eval_deps_tilde(
+    eps_nodes: &[[f64; 6]],
+    dn_dx_tilde1: &[f64],
+    triad: &LocalTriad,
+    c_phi: f64,
+    s_phi: f64,
+) -> [[f64; 3]; 3] {
+    let mut deps_glob = [0.0_f64; 6];
+    for (a, &d1) in dn_dx_tilde1.iter().enumerate() {
+        for c in 0..6 {
+            deps_glob[c] += d1 * eps_nodes[a][c];
+        }
+    }
+    // Halve engineering shears (`[3..6] = 2 * e_ij`) before converting to a 3x3 tensor.
+    deps_glob[3] *= 0.5;
+    deps_glob[4] *= 0.5;
+    deps_glob[5] *= 0.5;
+    let deps_loc = triad.mat3_to_local(&fem::rotation::tensor(&deps_glob));
+    rotate_mat3_to_moving_triad(deps_loc, c_phi, s_phi)
+}
+
+/// Integrate unnormalized mechanical and thermoelastic/eigenstrain interaction integrals
+/// for `[ModeI, ModeII, ModeIII, TStress]` over `ring_plan.elements` plus crack-face tractions.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_interaction_bar(
     ctx: &FractureContext,
@@ -35,8 +82,13 @@ pub fn evaluate_interaction_bar(
     poisson: f64,
     plane_constraint: PlaneConstraint,
     crack_faces_by_elem: &BTreeMap<u32, Vec<usize>>,
-) -> Result<[f64; 4]> {
-    let mut i_vol_bar = [0.0_f64; 4];
+    nodal_eps_thermal: Option<&BTreeMap<u32, [f64; 6]>>,
+    nodal_eps_initial: Option<&BTreeMap<u32, [f64; 6]>>,
+) -> Result<InteractionBarTerms> {
+    let mut i_mech_bar = [0.0_f64; 4];
+    let mut i_therm_bar = [0.0_f64; 4];
+    let mut i_init_bar = [0.0_f64; 4];
+    let has_vol_q_terms = nodal_eps_thermal.is_some() || nodal_eps_initial.is_some();
 
     for &elem_label in &ring_plan.elements {
         let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
@@ -72,9 +124,17 @@ pub fn evaluate_interaction_bar(
         let q_min = q_elem.iter().copied().fold(f64::INFINITY, f64::min);
         let q_max = q_elem.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let q_is_zero = q_max.abs() <= 1e-15 && q_min.abs() <= 1e-15;
-        if q_is_zero || ((q_max - q_min).abs() <= 1e-15 && matches!(curvature, CurvatureFit::Straight)) {
+        if q_is_zero
+            || (!has_vol_q_terms
+                && (q_max - q_min).abs() <= 1e-15
+                && matches!(curvature, CurvatureFit::Straight))
+        {
             continue;
         }
+
+        let elem_eps_th = collect_nodal_voigt6(&entry.nodes, nodal_eps_thermal, "eps_thermal")?;
+        let elem_eps_init =
+            collect_nodal_voigt6(&entry.nodes, nodal_eps_initial, "eps_initial")?;
 
         let rule_pts = entry.rule.points();
         for (pt, gp) in rule_pts.iter().zip(gp_slice.iter()) {
@@ -119,6 +179,8 @@ pub fn evaluate_interaction_bar(
 
             let mut grad_u = [[0.0_f64; 3]; 3];
             let mut dq_dx = [0.0_f64; 3];
+            let mut dn_dx0_vec = Vec::with_capacity(if has_vol_q_terms { n_nodes } else { 0 });
+            let mut dn_dx2_vec = Vec::with_capacity(if has_vol_q_terms { n_nodes } else { 0 });
             for (a, &dn) in shape.derivatives().iter().enumerate() {
                 let dn_dx = [
                     dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0],
@@ -135,6 +197,10 @@ pub fn evaluate_interaction_bar(
                 dq_dx[0] += dn_dx[0] * q_elem[a];
                 dq_dx[1] += dn_dx[1] * q_elem[a];
                 dq_dx[2] += dn_dx[2] * q_elem[a];
+                if has_vol_q_terms {
+                    dn_dx0_vec.push(dn_dx[0]);
+                    dn_dx2_vec.push(dn_dx[2]);
+                }
             }
 
             let sig = triad.voigt_stress_to_local_mat3(&gp.sigma);
@@ -173,6 +239,24 @@ pub fn evaluate_interaction_bar(
                     + sig_tilde[2][2] * dq_tilde[2],
             ];
             let w = pt.weight * det_j;
+            let (deps_th_tilde, deps_init_tilde) = if elem_eps_th.is_some() || elem_eps_init.is_some()
+            {
+                let dn_dx_tilde1: Vec<f64> = dn_dx0_vec
+                    .iter()
+                    .zip(&dn_dx2_vec)
+                    .map(|(&d0, &d2)| c_phi * d0 + s_phi * d2)
+                    .collect();
+                (
+                    elem_eps_th
+                        .as_deref()
+                        .map(|e| eval_deps_tilde(e, &dn_dx_tilde1, triad, c_phi, s_phi)),
+                    elem_eps_init
+                        .as_deref()
+                        .map(|e| eval_deps_tilde(e, &dn_dx_tilde1, triad, c_phi, s_phi)),
+                )
+            } else {
+                (None, None)
+            };
 
             for mode in ALL_AUX_MODES {
                 let aux = eval_aux_field(mode, polar.r, polar.theta, young, poisson, plane_constraint);
@@ -205,7 +289,26 @@ pub fn evaluate_interaction_bar(
                         + 2.0 * aux.stress[0][2] * grad_u_tilde[2][0];
                     kappa_over_h3 * q_gp * (compat + l33_rem + div_sig_aux)
                 };
-                i_vol_bar[mode as usize] += (term1 + term2 + term3 + term_extra) * w;
+                i_mech_bar[mode as usize] += (term1 + term2 + term3 + term_extra) * w;
+
+                if let Some(deps) = deps_th_tilde {
+                    let mut aux_dot_deps = 0.0_f64;
+                    for j in 0..3 {
+                        for k in 0..3 {
+                            aux_dot_deps += aux.stress[j][k] * deps[j][k];
+                        }
+                    }
+                    i_therm_bar[mode as usize] += aux_dot_deps * q_gp * w;
+                }
+                if let Some(deps) = deps_init_tilde {
+                    let mut aux_dot_deps = 0.0_f64;
+                    for j in 0..3 {
+                        for k in 0..3 {
+                            aux_dot_deps += aux.stress[j][k] * deps[j][k];
+                        }
+                    }
+                    i_init_bar[mode as usize] += aux_dot_deps * q_gp * w;
+                }
             }
         }
     }
@@ -230,10 +333,10 @@ pub fn evaluate_interaction_bar(
         )?
     };
 
-    Ok([
-        i_vol_bar[0] + i_face_bar[0],
-        i_vol_bar[1] + i_face_bar[1],
-        i_vol_bar[2] + i_face_bar[2],
-        i_vol_bar[3] + i_face_bar[3],
-    ])
+    Ok(InteractionBarTerms {
+        i_mech_bar,
+        i_therm_bar,
+        i_init_bar,
+        i_face_bar,
+    })
 }

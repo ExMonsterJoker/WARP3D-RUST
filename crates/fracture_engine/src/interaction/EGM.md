@@ -1,13 +1,13 @@
 # interaction
 
 ## Overview
-Mechanical two-state interaction integrals for linear-elastic stress intensity factors (`K_I`, `K_II`, `K_III`) and `T`-stresses (`T_11`, `T_33`), including Williams auxiliary fields, curvilinear polar projection, and crack-face `I_face` integration.
+Thermoelastic and eigenstrain two-state interaction integrals for linear-elastic stress intensity factors (`K_I`, `K_II`, `K_III`) and `T`-stresses (`T_11`, `T_33`), including Williams auxiliary fields, curvilinear polar projection, moving-triad eigenstrain gradients (`i_therm`, `i_init`), and crack-face `I_face` integration.
 
 ## Interface
 - `pub mod aux_fields`, `pub mod face_i`, `pub mod m_integral`, `pub mod polar` (`src/interaction/mod.rs`)
 - `polar.rs`: `PolarPoint`, `polar_coords`
 - `aux_fields.rs`: `AuxMode`, `ALL_AUX_MODES`, `AuxFieldPoint`, `eval_aux_field`
-- `m_integral.rs`: `evaluate_interaction_bar`
+- `m_integral.rs`: `InteractionBarTerms`, `evaluate_interaction_bar`
 - `face_i.rs`: `reorder_face_nodes_l603`, `evaluate_interaction_face_bar`
 
 ## Invariants

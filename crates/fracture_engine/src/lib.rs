@@ -47,6 +47,7 @@ pub use snapshot::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FiniteStrainConflict {
+    #[deprecated(note = "crack-face tractions are now supported under FiniteStrain")]
     CrackFaceTractions,
     EigenstrainGradient,
     InitialStateJ7J8,
@@ -58,6 +59,7 @@ pub enum FiniteStrainConflict {
 impl fmt::Display for FiniteStrainConflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[allow(deprecated)]
             Self::CrackFaceTractions => write!(f, "crack-face tractions"),
             Self::EigenstrainGradient => write!(f, "eigenstrain gradient (J6)"),
             Self::InitialStateJ7J8 => write!(f, "initial-state J7+J8"),

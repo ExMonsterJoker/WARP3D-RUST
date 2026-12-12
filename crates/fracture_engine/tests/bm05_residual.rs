@@ -192,11 +192,12 @@ fn solve_secp_residual(
     let mut out: Option<FractureStepResult> = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
         if out.is_none() {
-            out = Some(
-                domain
-                    .evaluate_j(snap, StepMetadata { step_index: 0 })
-                    .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-            );
+            let res = if use_eigenstrain {
+                domain.evaluate_all(snap, StepMetadata { step_index: 0 })
+            } else {
+                domain.evaluate_j(snap, StepMetadata { step_index: 0 })
+            };
+            out = Some(res.map_err(|e| solver::Error::Invalid(e.to_string()))?);
         }
         Ok(())
     };
@@ -318,6 +319,11 @@ fn bm05_secp_residual_p2_and_cosine_step0_and_superposition() {
 
         let res_j78 = solve_secp_residual(&fix, prof, false);
         let res_eig = solve_secp_residual(&fix, prof, true);
+        let InteractionOutcome::Computed(int_res) = &res_eig.stations[0].interaction else {
+            panic!("{golden_name}: expected Computed interaction outcome for EigenstrainGradient");
+        };
+        assert!(int_res.energy_consistency_rel_err.unwrap() < 0.015);
+        assert!(int_res.rings.iter().all(|r| r.i_init.is_some()));
         let res_face = solve_secp_face_pressure(&fix, prof);
 
         for (label, res) in [("J7+J8", &res_j78), ("Eigen", &res_eig)] {

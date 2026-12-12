@@ -482,6 +482,7 @@ fn resolve_load_schedule(model: &Model, step: &Step, load_name: &str) -> Result<
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use model::{Material, NonlinearStatic, Section};
