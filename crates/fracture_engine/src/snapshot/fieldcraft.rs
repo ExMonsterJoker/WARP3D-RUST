@@ -12,7 +12,7 @@ use crate::snapshot::context::{
     CrackFaceLoad, ElementEntry, FaceLoadKinematics, FaceTractionField, FractureContext,
     LoadSchedule, TractionSpec,
 };
-use crate::{FractureError, Result};
+use crate::error::{FractureError, Result};
 
 /// Opaque token returned by [`apply_consistent_face_tractions`] so solver loads and
 /// `J_face`/`I_face` surface integrands derive from a single source of truth.

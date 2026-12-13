@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::MechanicalOnlyDiagnostic;
+use crate::error::MechanicalOnlyDiagnostic;
 use crate::frame::triad::LocalTriad;
 
 /// Schema version for [`FractureStepResult`].

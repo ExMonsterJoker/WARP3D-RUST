@@ -33,7 +33,7 @@ use crate::result::{
 };
 use crate::snapshot::baseline::InitialStateBaseline;
 use crate::snapshot::context::{DomainSubsetCache, FractureContext};
-use crate::{FiniteStrainConflict, FractureError, MechanicalOnlyDiagnostic, Result};
+use crate::error::{FiniteStrainConflict, FractureError, MechanicalOnlyDiagnostic, Result};
 
 const ACTIVE_FIELD_TOL: f64 = 1.0e-12;
 
@@ -141,45 +141,7 @@ impl PreparedDomain {
     /// `Ring 1..=N+1`, local triads, curvature, `q`-fields, and `A_q`.
     pub fn new(ctx: &FractureContext, config: DomainConfig) -> Result<Self> {
         ctx.validate()?;
-
-        if config.max_ring < 2 {
-            return Err(FractureError::InsufficientRings {
-                requested: config.max_ring,
-                minimum: 2,
-            });
-        }
-        if config.min_ring < 1 || config.min_ring > config.max_ring {
-            return Err(FractureError::InvalidInput(format!(
-                "invalid ring range {}..={}",
-                config.min_ring, config.max_ring
-            )));
-        }
-        if config.summary_ring_range.0 < config.min_ring
-            || config.summary_ring_range.1 > config.max_ring
-            || config.summary_ring_range.0 > config.summary_ring_range.1
-        {
-            return Err(FractureError::InvalidInput(format!(
-                "summary_ring_range {:?} outside {}..={}",
-                config.summary_ring_range, config.min_ring, config.max_ring
-            )));
-        }
-
-        // Static FiniteStrain exclusions
-        if config.kinematics == KinematicsMode::FiniteStrain {
-            match config.residual {
-                ResidualFormulation::EigenstrainGradient { .. } => {
-                    return Err(FractureError::UnsupportedFiniteStrainCombination(
-                        FiniteStrainConflict::EigenstrainGradient,
-                    ));
-                }
-                ResidualFormulation::InitialStateJ7J8 { .. } => {
-                    return Err(FractureError::UnsupportedFiniteStrainCombination(
-                        FiniteStrainConflict::InitialStateJ7J8,
-                    ));
-                }
-                ResidualFormulation::None => {}
-            }
-        }
+        validate_domain_config(&config)?;
 
         let front = CrackFront::build(
             ctx,
@@ -197,57 +159,9 @@ impl PreparedDomain {
 
         match config.q_profile {
             QProfile::UniformFrontAdvance => {
-                if !front.is_collinear(ctx, 1.0e-4)? {
-                    return Err(FractureError::DegenerateFront(
-                        "QProfile::UniformFrontAdvance (Type 4) requires a straight, open collinear crack front"
-                            .to_string(),
-                    ));
-                }
-                let origin = ctx.node_coords(front.front_nodes[0])?;
-                let p_last = ctx.node_coords(front.front_nodes[front.front_nodes.len() - 1])?;
-                let t_raw = if let Some(overrides) = &config.tangent_override
-                    && let Some(&t) = overrides.get(&0)
-                {
-                    t
-                } else {
-                    fem::frame::sub(p_last, origin)
-                };
-                let hint_vec = config.advance_hint.resolve_for_station(0, origin)?;
-                let triad = LocalTriad::from_normal_and_tangent(
-                    origin,
-                    config.crack_plane_normal,
-                    t_raw,
-                    hint_vec,
-                )?;
-
-                let (ring_plans, halo) =
-                    expand_uniform_rings(&node_to_elems, ctx, &front, config.max_ring);
+                let (station, halo) = build_uniform_station(ctx, &config, &front, &node_to_elems)?;
                 halo_set.extend(halo);
-
-                let ring1_elements: BTreeSet<u32> = ring_plans[0].elements.iter().copied().collect();
-                let mut a_qs = Vec::with_capacity(ring_plans.len());
-                for plan in &ring_plans {
-                    let fq = front_nodal_q_values(&front, plan, FrontQOrder::Linear);
-                    a_qs.push(compute_front_q_area(ctx, &front, &fq)?);
-                }
-
-                let active_segments: Vec<usize> = (0..front.segment_count()).collect();
-                let front_local_segments =
-                    build_front_local_segments(ctx, &front, &active_segments, &triad)?;
-                stations.push(PreparedStation {
-                    station_index: 0,
-                    front_node: front.front_nodes[0],
-                    coords: origin,
-                    arc_length: 0.0,
-                    triad,
-                    curvature: CurvatureFit::Straight,
-                    active_segments,
-                    front_local_segments,
-                    ring_plans,
-                    ring1_elements,
-                    a_qs,
-                    front_q_order: FrontQOrder::Linear,
-                });
+                stations.push(station);
             }
             QProfile::PointwiseStation {
                 style,
@@ -261,110 +175,18 @@ impl PreparedDomain {
                     ));
                 }
                 let corners = front.corner_indices();
-                let n_corners = corners.len();
-                let target_corners: Vec<usize> = match style {
-                    PointwiseStyle::Auto => (0..n_corners).collect(),
-                    PointwiseStyle::SingleStation(idx) => {
-                        if idx >= n_corners {
-                            return Err(FractureError::InvalidInput(format!(
-                                "PointwiseStyle::SingleStation({idx}) out of range (n_corners={n_corners})"
-                            )));
-                        }
-                        vec![idx]
-                    }
-                };
-
-                for c_pos in target_corners {
-                    let front_idx = corners[c_pos];
-                    let front_node = front.front_nodes[front_idx];
-                    let origin = ctx.node_coords(front_node)?;
-                    let t_raw = compute_station_tangent(
-                        &front,
+                for c_pos in pointwise_target_corners(style, corners.len())? {
+                    let (station, halo) = build_pointwise_station(
                         ctx,
-                        front_idx,
-                        config.tangent_override.as_ref(),
-                    )?;
-                    let hint_vec = config.advance_hint.resolve_for_station(c_pos, origin)?;
-                    let triad = LocalTriad::from_normal_and_tangent(
-                        origin,
-                        config.crack_plane_normal,
-                        t_raw,
-                        hint_vec,
-                    )?;
-
-                    let (kind, left_idx, right_idx) = if front.closed_loop {
-                        let prev_c = if c_pos == 0 { n_corners - 1 } else { c_pos - 1 };
-                        let next_c = (c_pos + 1) % n_corners;
-                        (
-                            StationKind::PointwiseType2,
-                            Some(corners[prev_c]),
-                            Some(corners[next_c]),
-                        )
-                    } else if c_pos == 0 {
-                        (StationKind::PointwiseType1, None, Some(corners[1]))
-                    } else if c_pos + 1 == n_corners {
-                        (
-                            StationKind::PointwiseType3,
-                            Some(corners[c_pos - 1]),
-                            None,
-                        )
-                    } else {
-                        (
-                            StationKind::PointwiseType2,
-                            Some(corners[c_pos - 1]),
-                            Some(corners[c_pos + 1]),
-                        )
-                    };
-
-                    let (ring_plans, halo) = expand_pointwise_rings(
+                        &config,
+                        &front,
                         &node_to_elems,
-                        ctx,
-                        &front,
-                        kind,
-                        left_idx,
-                        front_idx,
-                        right_idx,
-                        config.max_ring,
-                    );
+                        &corners,
+                        c_pos,
+                        order,
+                    )?;
                     halo_set.extend(halo);
-
-                    let ring1_elements: BTreeSet<u32> =
-                        ring_plans[0].elements.iter().copied().collect();
-                    let mut a_qs = Vec::with_capacity(ring_plans.len());
-                    for plan in &ring_plans {
-                        let fq = front_nodal_q_values(&front, plan, order);
-                        a_qs.push(compute_front_q_area(ctx, &front, &fq)?);
-                    }
-
-                    // Curvature fit from neighboring front nodes
-                    let cur_indices = collect_curvature_indices(&front, front_idx);
-                    let mut local_xz = Vec::with_capacity(cur_indices.len());
-                    for idx in cur_indices {
-                        let p_loc = triad.point_to_local(ctx.node_coords(front.front_nodes[idx])?);
-                        local_xz.push([p_loc[0], p_loc[2]]);
-                    }
-                    let seg_len = front.total_length / (front.segment_count().max(1) as f64);
-                    let curvature =
-                        fit_station_curvature(&local_xz, seg_len, config.curvature_mode);
-
-                    let active_segments = station_active_segments(&front, c_pos, n_corners);
-                    let front_local_segments =
-                        build_front_local_segments(ctx, &front, &active_segments, &triad)?;
-
-                    stations.push(PreparedStation {
-                        station_index: c_pos,
-                        front_node,
-                        coords: origin,
-                        arc_length: front.arc_lengths[front_idx],
-                        triad,
-                        curvature,
-                        active_segments,
-                        front_local_segments,
-                        ring_plans,
-                        ring1_elements,
-                        a_qs,
-                        front_q_order: order,
-                    });
+                    stations.push(station);
                 }
             }
         }
@@ -988,6 +810,229 @@ impl PreparedDomain {
     }
 }
 
+fn validate_domain_config(config: &DomainConfig) -> Result<()> {
+    if config.max_ring < 2 {
+        return Err(FractureError::InsufficientRings {
+            requested: config.max_ring,
+            minimum: 2,
+        });
+    }
+    if config.min_ring < 1 || config.min_ring > config.max_ring {
+        return Err(FractureError::InvalidInput(format!(
+            "invalid ring range {}..={}",
+            config.min_ring, config.max_ring
+        )));
+    }
+    if config.summary_ring_range.0 < config.min_ring
+        || config.summary_ring_range.1 > config.max_ring
+        || config.summary_ring_range.0 > config.summary_ring_range.1
+    {
+        return Err(FractureError::InvalidInput(format!(
+            "summary_ring_range {:?} outside {}..={}",
+            config.summary_ring_range, config.min_ring, config.max_ring
+        )));
+    }
+
+    // Static FiniteStrain exclusions
+    if config.kinematics == KinematicsMode::FiniteStrain {
+        match config.residual {
+            ResidualFormulation::EigenstrainGradient { .. } => {
+                return Err(FractureError::UnsupportedFiniteStrainCombination(
+                    FiniteStrainConflict::EigenstrainGradient,
+                ));
+            }
+            ResidualFormulation::InitialStateJ7J8 { .. } => {
+                return Err(FractureError::UnsupportedFiniteStrainCombination(
+                    FiniteStrainConflict::InitialStateJ7J8,
+                ));
+            }
+            ResidualFormulation::None => {}
+        }
+    }
+    Ok(())
+}
+
+fn build_uniform_station(
+    ctx: &FractureContext,
+    config: &DomainConfig,
+    front: &CrackFront,
+    node_to_elems: &BTreeMap<u32, Vec<u32>>,
+) -> Result<(PreparedStation, BTreeSet<u32>)> {
+    if !front.is_collinear(ctx, 1.0e-4)? {
+        return Err(FractureError::DegenerateFront(
+            "QProfile::UniformFrontAdvance (Type 4) requires a straight, open collinear crack front"
+                .to_string(),
+        ));
+    }
+    let origin = ctx.node_coords(front.front_nodes[0])?;
+    let p_last = ctx.node_coords(front.front_nodes[front.front_nodes.len() - 1])?;
+    let t_raw = if let Some(overrides) = &config.tangent_override
+        && let Some(&t) = overrides.get(&0)
+    {
+        t
+    } else {
+        fem::frame::sub(p_last, origin)
+    };
+    let hint_vec = config.advance_hint.resolve_for_station(0, origin)?;
+    let triad = LocalTriad::from_normal_and_tangent(
+        origin,
+        config.crack_plane_normal,
+        t_raw,
+        hint_vec,
+    )?;
+
+    let (ring_plans, halo) =
+        expand_uniform_rings(node_to_elems, ctx, front, config.max_ring);
+
+    let ring1_elements: BTreeSet<u32> = ring_plans[0].elements.iter().copied().collect();
+    let mut a_qs = Vec::with_capacity(ring_plans.len());
+    for plan in &ring_plans {
+        let fq = front_nodal_q_values(front, plan, FrontQOrder::Linear);
+        a_qs.push(compute_front_q_area(ctx, front, &fq)?);
+    }
+
+    let active_segments: Vec<usize> = (0..front.segment_count()).collect();
+    let front_local_segments =
+        build_front_local_segments(ctx, front, &active_segments, &triad)?;
+
+    Ok((
+        PreparedStation {
+            station_index: 0,
+            front_node: front.front_nodes[0],
+            coords: origin,
+            arc_length: 0.0,
+            triad,
+            curvature: CurvatureFit::Straight,
+            active_segments,
+            front_local_segments,
+            ring_plans,
+            ring1_elements,
+            a_qs,
+            front_q_order: FrontQOrder::Linear,
+        },
+        halo,
+    ))
+}
+
+fn pointwise_target_corners(style: PointwiseStyle, n_corners: usize) -> Result<Vec<usize>> {
+    match style {
+        PointwiseStyle::Auto => Ok((0..n_corners).collect()),
+        PointwiseStyle::SingleStation(idx) => {
+            if idx >= n_corners {
+                return Err(FractureError::InvalidInput(format!(
+                    "PointwiseStyle::SingleStation({idx}) out of range (n_corners={n_corners})"
+                )));
+            }
+            Ok(vec![idx])
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pointwise_station(
+    ctx: &FractureContext,
+    config: &DomainConfig,
+    front: &CrackFront,
+    node_to_elems: &BTreeMap<u32, Vec<u32>>,
+    corners: &[usize],
+    c_pos: usize,
+    order: FrontQOrder,
+) -> Result<(PreparedStation, BTreeSet<u32>)> {
+    let n_corners = corners.len();
+    let front_idx = corners[c_pos];
+    let front_node = front.front_nodes[front_idx];
+    let origin = ctx.node_coords(front_node)?;
+    let t_raw = compute_station_tangent(
+        front,
+        ctx,
+        front_idx,
+        config.tangent_override.as_ref(),
+    )?;
+    let hint_vec = config.advance_hint.resolve_for_station(c_pos, origin)?;
+    let triad = LocalTriad::from_normal_and_tangent(
+        origin,
+        config.crack_plane_normal,
+        t_raw,
+        hint_vec,
+    )?;
+
+    let (kind, left_idx, right_idx) = if front.closed_loop {
+        let prev_c = if c_pos == 0 { n_corners - 1 } else { c_pos - 1 };
+        let next_c = (c_pos + 1) % n_corners;
+        (
+            StationKind::PointwiseType2,
+            Some(corners[prev_c]),
+            Some(corners[next_c]),
+        )
+    } else if c_pos == 0 {
+        (StationKind::PointwiseType1, None, Some(corners[1]))
+    } else if c_pos + 1 == n_corners {
+        (
+            StationKind::PointwiseType3,
+            Some(corners[c_pos - 1]),
+            None,
+        )
+    } else {
+        (
+            StationKind::PointwiseType2,
+            Some(corners[c_pos - 1]),
+            Some(corners[c_pos + 1]),
+        )
+    };
+
+    let (ring_plans, halo) = expand_pointwise_rings(
+        node_to_elems,
+        ctx,
+        front,
+        kind,
+        left_idx,
+        front_idx,
+        right_idx,
+        config.max_ring,
+    );
+
+    let ring1_elements: BTreeSet<u32> =
+        ring_plans[0].elements.iter().copied().collect();
+    let mut a_qs = Vec::with_capacity(ring_plans.len());
+    for plan in &ring_plans {
+        let fq = front_nodal_q_values(front, plan, order);
+        a_qs.push(compute_front_q_area(ctx, front, &fq)?);
+    }
+
+    // Curvature fit from neighboring front nodes
+    let cur_indices = collect_curvature_indices(front, front_idx);
+    let mut local_xz = Vec::with_capacity(cur_indices.len());
+    for idx in cur_indices {
+        let p_loc = triad.point_to_local(ctx.node_coords(front.front_nodes[idx])?);
+        local_xz.push([p_loc[0], p_loc[2]]);
+    }
+    let seg_len = front.total_length / (front.segment_count().max(1) as f64);
+    let curvature =
+        fit_station_curvature(&local_xz, seg_len, config.curvature_mode);
+
+    let active_segments = station_active_segments(front, c_pos, n_corners);
+    let front_local_segments =
+        build_front_local_segments(ctx, front, &active_segments, &triad)?;
+
+    Ok((
+        PreparedStation {
+            station_index: c_pos,
+            front_node,
+            coords: origin,
+            arc_length: front.arc_lengths[front_idx],
+            triad,
+            curvature,
+            active_segments,
+            front_local_segments,
+            ring_plans,
+            ring1_elements,
+            a_qs,
+            front_q_order: order,
+        },
+        halo,
+    ))
+}
+
 fn verify_homogeneous_domain(ctx: &FractureContext, halo_elements: &[u32]) -> Result<(f64, f64)> {
     let mut ref_e_nu: Option<(f64, f64)> = None;
     for &elem_label in halo_elements {
@@ -1096,590 +1141,5 @@ fn max_norm_inf(v: &[f64; 6]) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::snapshot::context::ElementEntry;
-    use fem::quadrature::Rule;
-    use model::ElementKind;
-
-    fn two_ring_hex8_ctx(second_young: f64) -> FractureContext {
-        let mut ctx = FractureContext::default();
-        for ix in 0..=2 {
-            for iy in 0..=1 {
-                for iz in 0..=1 {
-                    let id = (ix * 4 + iy * 2 + iz + 1) as u32;
-                    ctx.nodes.insert(id, [ix as f64, iy as f64, iz as f64]);
-                }
-            }
-        }
-        let n = |ix: u32, iy: u32, iz: u32| ix * 4 + iy * 2 + iz + 1;
-        ctx.elements.insert(
-            1,
-            ElementEntry {
-                kind: ElementKind::Hex8,
-                nodes: vec![
-                    n(0, 0, 0),
-                    n(1, 0, 0),
-                    n(1, 1, 0),
-                    n(0, 1, 0),
-                    n(0, 0, 1),
-                    n(1, 0, 1),
-                    n(1, 1, 1),
-                    n(0, 1, 1),
-                ],
-                rule: Rule::Hex(2),
-                young: 200_000.0,
-                poisson: 0.3,
-            },
-        );
-        ctx.elements.insert(
-            2,
-            ElementEntry {
-                kind: ElementKind::Hex8,
-                nodes: vec![
-                    n(1, 0, 0),
-                    n(2, 0, 0),
-                    n(2, 1, 0),
-                    n(1, 1, 0),
-                    n(1, 0, 1),
-                    n(2, 0, 1),
-                    n(2, 1, 1),
-                    n(1, 1, 1),
-                ],
-                rule: Rule::Hex(2),
-                young: second_young,
-                poisson: 0.3,
-            },
-        );
-        ctx
-    }
-
-    #[test]
-    fn prepared_domain_enforces_guards() {
-        let ctx_inhom = two_ring_hex8_ctx(210_000.0);
-        let cfg = DomainConfig {
-            front_nodes: vec![1, 2],
-            front_order: FrontOrder::Linear,
-            max_ring: 2,
-            summary_ring_range: (1, 2),
-            ..DomainConfig::default()
-        };
-        let err = PreparedDomain::new(&ctx_inhom, cfg.clone());
-        assert!(matches!(
-            err,
-            Err(FractureError::InhomogeneousElasticDomain { elem_label: 2, .. })
-        ));
-
-        let ctx_ok = two_ring_hex8_ctx(200_000.0);
-        let mut cfg_rings = cfg.clone();
-        cfg_rings.max_ring = 1;
-        assert!(matches!(
-            PreparedDomain::new(&ctx_ok, cfg_rings),
-            Err(FractureError::InsufficientRings {
-                requested: 1,
-                minimum: 2
-            })
-        ));
-
-        let mut cfg_fs = cfg;
-        cfg_fs.kinematics = KinematicsMode::FiniteStrain;
-        cfg_fs.residual = ResidualFormulation::InitialStateJ7J8 {
-            baseline: None,
-            omit_j7_j8_front_elems: true,
-        };
-        assert!(matches!(
-            PreparedDomain::new(&ctx_ok, cfg_fs),
-            Err(FractureError::UnsupportedFiniteStrainCombination(
-                FiniteStrainConflict::InitialStateJ7J8
-            ))
-        ));
-
-        let mut cfg_mid = DomainConfig {
-            front_nodes: vec![1, 2],
-            front_order: FrontOrder::Linear,
-            max_ring: 2,
-            summary_ring_range: (1, 2),
-            ..DomainConfig::default()
-        };
-        cfg_mid.q_profile = QProfile::PointwiseStation {
-            style: PointwiseStyle::Auto,
-            order: FrontQOrder::Linear,
-            include_midside_stations: true,
-        };
-        assert!(matches!(
-            PreparedDomain::new(&ctx_ok, cfg_mid),
-            Err(FractureError::InvalidInput(_))
-        ));
-    }
-
-    #[test]
-    fn mechanical_only_and_combined_face_thermal_guards() -> Result<()> {
-        use crate::snapshot::analytical::AnalyticalSnapshot;
-        use crate::snapshot::baseline::InitialStateBaseline;
-        use crate::snapshot::context::{CrackFaceLoad, LoadSchedule, TractionSpec};
-        use fem::snapshot::GaussPointData;
-
-        let ctx_base = two_ring_hex8_ctx(200_000.0);
-        let cfg = DomainConfig {
-            front_nodes: vec![1, 2],
-            front_order: FrontOrder::Linear,
-            max_ring: 2,
-            summary_ring_range: (1, 2),
-            ..DomainConfig::default()
-        };
-        let dom = PreparedDomain::new(&ctx_base, cfg.clone())?;
-        let zero_gp = |xyz: [f64; 3]| GaussPointData {
-            xyz_ref: xyz,
-            f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            sigma: [0.0; 6],
-            w_elastic_0: 1.0,
-            w_plastic_0: 0.0,
-            plastic_strain: 0.0,
-            eps_thermal: [0.0; 6],
-            eps_initial: [0.0; 6],
-        };
-
-        // 1-2: plastic_strain, w_plastic_0 still block interaction integrals
-        for case in 0..2 {
-            let snap = AnalyticalSnapshot::from_fields(
-                &ctx_base,
-                1.0,
-                1,
-                |xyz| {
-                    let mut gp = zero_gp(xyz);
-                    if case == 0 {
-                        gp.plastic_strain = 1.0e-6;
-                    } else {
-                        gp.w_plastic_0 = 1.0e-6;
-                    }
-                    gp
-                },
-                |_| [0.0; 3],
-            )?;
-            let err = dom.evaluate_interaction(&snap, StepMetadata { step_index: 0 });
-            assert!(matches!(err, Err(FractureError::MechanicalOnlyViolation(_))));
-            let res = dom.evaluate_all(&snap, StepMetadata { step_index: 0 })?;
-            assert!(matches!(
-                res.stations[0].interaction,
-                InteractionOutcome::Inapplicable(_)
-            ));
-        }
-
-        // 3: eps_thermal allowed when include_j_therm == true; fails fast with InvalidInput when false
-        let snap_therm = AnalyticalSnapshot::from_fields(
-            &ctx_base,
-            1.0,
-            1,
-            |xyz| {
-                let mut gp = zero_gp(xyz);
-                gp.eps_thermal[0] = 1.0e-6;
-                gp
-            },
-            |_| [0.0; 3],
-        )?;
-        let res_th = dom.evaluate_all(&snap_therm, StepMetadata { step_index: 0 })?;
-        assert!(matches!(
-            res_th.stations[0].interaction,
-            InteractionOutcome::Computed(_)
-        ));
-        let mut cfg_no_th = cfg.clone();
-        cfg_no_th.include_j_therm = false;
-        let dom_no_th = PreparedDomain::new(&ctx_base, cfg_no_th)?;
-        assert!(matches!(
-            dom_no_th.evaluate_interaction(&snap_therm, StepMetadata { step_index: 0 }),
-            Err(FractureError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            dom_no_th.evaluate_all(&snap_therm, StepMetadata { step_index: 0 }),
-            Err(FractureError::InvalidInput(_))
-        ));
-
-        // 4: eps_initial fails fast under ResidualFormulation::None; succeeds under EigenstrainGradient { include_j_init: true }
-        let snap_init = AnalyticalSnapshot::from_fields(
-            &ctx_base,
-            1.0,
-            1,
-            |xyz| {
-                let mut gp = zero_gp(xyz);
-                gp.eps_initial[0] = 1.0e-6;
-                gp
-            },
-            |_| [0.0; 3],
-        )?;
-        assert!(matches!(
-            dom.evaluate_interaction(&snap_init, StepMetadata { step_index: 0 }),
-            Err(FractureError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            dom.evaluate_all(&snap_init, StepMetadata { step_index: 0 }),
-            Err(FractureError::InvalidInput(_))
-        ));
-        let mut cfg_init_grad = cfg.clone();
-        cfg_init_grad.residual = ResidualFormulation::EigenstrainGradient {
-            include_j_init: true,
-        };
-        let dom_init_grad = PreparedDomain::new(&ctx_base, cfg_init_grad)?;
-        let res_init_grad =
-            dom_init_grad.evaluate_all(&snap_init, StepMetadata { step_index: 0 })?;
-        assert!(matches!(
-            res_init_grad.stations[0].interaction,
-            InteractionOutcome::Computed(_)
-        ));
-
-        // 5: initial_stress_active
-        let mut ctx_init = ctx_base.clone();
-        ctx_init.initial_stress_active = true;
-        let dom_init = PreparedDomain::new(&ctx_init, cfg.clone())?;
-        let snap_clean = AnalyticalSnapshot::from_fields(&ctx_init, 1.0, 1, zero_gp, |_| [0.0; 3])?;
-        assert!(matches!(
-            dom_init.evaluate_interaction(&snap_clean, StepMetadata { step_index: 0 }),
-            Err(FractureError::MechanicalOnlyViolation(_))
-        ));
-        let res_init = dom_init.evaluate_all(&snap_clean, StepMetadata { step_index: 0 })?;
-        assert!(matches!(
-            res_init.stations[0].interaction,
-            InteractionOutcome::Inapplicable(_)
-        ));
-
-        // 6: InitialStateBaseline present
-        let baseline = InitialStateBaseline::capture(&ctx_base, &[1, 2], &snap_clean)?;
-        let mut cfg_base = cfg.clone();
-        cfg_base.residual = ResidualFormulation::InitialStateJ7J8 {
-            baseline: Some(baseline),
-            omit_j7_j8_front_elems: true,
-        };
-        let dom_b = PreparedDomain::new(&ctx_base, cfg_base)?;
-        assert!(matches!(
-            dom_b.evaluate_interaction(&snap_clean, StepMetadata { step_index: 0 }),
-            Err(FractureError::MechanicalOnlyViolation(_))
-        ));
-
-        // Combined small-strain crack-face traction + thermal strain is permitted in both evaluate_j and evaluate_interaction
-        let mut ctx_cf = ctx_base.clone();
-        ctx_cf.crack_faces.push(CrackFaceLoad {
-            elem_label: 1,
-            face_idx: 2,
-            traction: TractionSpec::UniformPressure(10.0),
-            schedule: LoadSchedule::GlobalLoadFactor,
-            kinematics: crate::FaceLoadKinematics::ReferenceDead,
-        });
-        let dom_cf = PreparedDomain::new(&ctx_cf, cfg.clone())?;
-        let snap_th = AnalyticalSnapshot::from_fields(
-            &ctx_cf,
-            1.0,
-            1,
-            |xyz| {
-                let mut gp = zero_gp(xyz);
-                gp.eps_thermal[0] = 1.0e-5;
-                gp
-            },
-            |_| [0.0; 3],
-        )?;
-        assert!(dom_cf.evaluate_j(&snap_th, StepMetadata { step_index: 0 }).is_ok());
-        let cf_int = dom_cf.evaluate_interaction(&snap_th, StepMetadata { step_index: 0 })?;
-        assert!(matches!(
-            cf_int.stations[0].interaction,
-            InteractionOutcome::Computed(ref r) if r.rings.iter().all(|ring| ring.i_face.is_some())
-        ));
-
-        // FiniteStrain evaluate_j succeeds on clean snapshot; evaluate_interaction rejects;
-        // evaluate_all degrades interaction to Inapplicable(finite_strain_active: true).
-        let mut cfg_fs = cfg;
-        cfg_fs.kinematics = KinematicsMode::FiniteStrain;
-        let dom_fs = PreparedDomain::new(&ctx_base, cfg_fs)?;
-        assert!(dom_fs.evaluate_j(&snap_clean, StepMetadata { step_index: 0 }).is_ok());
-        assert!(matches!(
-            dom_fs.evaluate_interaction(&snap_clean, StepMetadata { step_index: 0 }),
-            Err(FractureError::UnsupportedFiniteStrainCombination(
-                FiniteStrainConflict::InteractionIntegral
-            ))
-        ));
-        let fs_all = dom_fs.evaluate_all(&snap_clean, StepMetadata { step_index: 0 })?;
-        assert!(fs_all.stations.iter().all(|s| matches!(
-            &s.interaction,
-            InteractionOutcome::Inapplicable(diag) if diag.finite_strain_active
-        )));
-
-        Ok(())
-    }
-
-    #[test]
-    fn j6_toggles_and_initial_state_j7_j8_gate() -> Result<()> {
-        use crate::snapshot::analytical::AnalyticalSnapshot;
-        use fem::snapshot::GaussPointData;
-
-        let ctx = two_ring_hex8_ctx(200_000.0);
-        let cfg_base = DomainConfig {
-            front_nodes: vec![1, 2],
-            front_order: FrontOrder::Linear,
-            max_ring: 2,
-            summary_ring_range: (1, 2),
-            ..DomainConfig::default()
-        };
-
-        let snap = AnalyticalSnapshot::from_fields(
-            &ctx,
-            1.0,
-            1,
-            |xyz| GaussPointData {
-                xyz_ref: xyz,
-                f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                sigma: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                w_elastic_0: 0.025,
-                w_plastic_0: 0.0,
-                plastic_strain: 0.0,
-                eps_thermal: [1.0e-3 * xyz[0], 0.0, 0.0, 0.0, 0.0, 0.0],
-                eps_initial: [2.0e-3 * xyz[0], 0.0, 0.0, 0.0, 0.0, 0.0],
-            },
-            |_| [0.0; 3],
-        )?;
-
-        // InitialStateJ7J8 rejects nonzero eps_initial
-        let mut cfg_j78 = cfg_base.clone();
-        cfg_j78.residual = ResidualFormulation::InitialStateJ7J8 {
-            baseline: None,
-            omit_j7_j8_front_elems: true,
-        };
-        let dom_j78 = PreparedDomain::new(&ctx, cfg_j78.clone())?;
-        assert!(matches!(
-            dom_j78.evaluate_j(&snap, StepMetadata { step_index: 0 }),
-            Err(FractureError::InvalidInput(_))
-        ));
-
-        // InitialStateJ7J8 with eps_initial == 0: disables explicit J6, respects omit_j7_j8_front_elems,
-        // and enforces InvalidBaselineIncrement on baseline capture.
-        let snap_no_eig = AnalyticalSnapshot::from_fields(
-            &ctx,
-            1.0,
-            1,
-            |xyz| GaussPointData {
-                xyz_ref: xyz,
-                f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                sigma: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                w_elastic_0: 0.025 + 0.01 * xyz[0],
-                w_plastic_0: 0.005 * xyz[0],
-                plastic_strain: 0.0,
-                eps_thermal: [1.0e-3 * xyz[0], 0.0, 0.0, 0.0, 0.0, 0.0],
-                eps_initial: [0.0; 6],
-            },
-            |xyz| [1.0e-3 * xyz[0], 0.0, 0.0],
-        )?;
-        let res_omit = dom_j78.evaluate_j(&snap_no_eig, StepMetadata { step_index: 0 })?;
-        assert_eq!(res_omit.stations[0].rings[0].j_therm, 0.0);
-        assert_eq!(res_omit.stations[0].rings[0].j_init_or_j7_j8, 0.0);
-        assert!(res_omit.stations[0].rings[1].j_init_or_j7_j8.abs() > 1.0e-4);
-
-        let dom_incl = dom_j78.with_residual(ResidualFormulation::InitialStateJ7J8 {
-            baseline: None,
-            omit_j7_j8_front_elems: false,
-        })?;
-        let res_incl = dom_incl.evaluate_j(&snap_no_eig, StepMetadata { step_index: 0 })?;
-        assert!(res_incl.stations[0].rings[0].j_init_or_j7_j8.abs() > 1.0e-4);
-
-        let baseline = dom_j78.capture_baseline(&snap_no_eig)?;
-        let dom_b = dom_j78.with_residual(ResidualFormulation::InitialStateJ7J8 {
-            baseline: Some(baseline),
-            omit_j7_j8_front_elems: true,
-        })?;
-        assert!(matches!(
-            dom_b.evaluate_j(&snap_no_eig, StepMetadata { step_index: 0 }),
-            Err(FractureError::InvalidBaselineIncrement {
-                baseline_increment: 1,
-                snapshot_increment: 1
-            })
-        ));
-        let snap_later = AnalyticalSnapshot::from_fields(
-            &ctx,
-            2.0,
-            2,
-            |xyz| GaussPointData {
-                xyz_ref: xyz,
-                f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                sigma: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                w_elastic_0: 0.025 + 0.01 * xyz[0],
-                w_plastic_0: 0.008 * xyz[0],
-                plastic_strain: 0.0,
-                eps_thermal: [0.0; 6],
-                eps_initial: [0.0; 6],
-            },
-            |xyz| [1.0e-3 * xyz[0], 0.0, 0.0],
-        )?;
-        let res_later = dom_b.evaluate_j(&snap_later, StepMetadata { step_index: 1 })?;
-        assert!(res_later.stations[0].rings[1].j_init_or_j7_j8.abs() > 1.0e-4);
-
-        // Both toggles ON under EigenstrainGradient
-        let mut cfg_on = cfg_base.clone();
-        cfg_on.include_j_therm = true;
-        cfg_on.residual = ResidualFormulation::EigenstrainGradient {
-            include_j_init: true,
-        };
-        let dom_on = PreparedDomain::new(&ctx, cfg_on)?;
-        let res_on = dom_on.evaluate_j(&snap, StepMetadata { step_index: 0 })?;
-        let r_on = &res_on.stations[0].rings[1];
-        assert!(r_on.j_therm.abs() > 1.0e-3);
-        assert!(r_on.j_init_or_j7_j8.abs() > 1.0e-3);
-        assert!(
-            (r_on.j_total - (r_on.j_mech + r_on.j_therm + r_on.j_init_or_j7_j8 + r_on.j_face)).abs()
-                < 1.0e-12
-        );
-
-        // Thermal OFF, Init ON
-        let mut cfg_no_th = cfg_base.clone();
-        cfg_no_th.include_j_therm = false;
-        cfg_no_th.residual = ResidualFormulation::EigenstrainGradient {
-            include_j_init: true,
-        };
-        let res_no_th = PreparedDomain::new(&ctx, cfg_no_th)?
-            .evaluate_j(&snap, StepMetadata { step_index: 0 })?;
-        assert_eq!(res_no_th.stations[0].rings[1].j_therm, 0.0);
-        assert_eq!(
-            res_no_th.stations[0].rings[1].j_init_or_j7_j8,
-            r_on.j_init_or_j7_j8
-        );
-
-        // Thermal ON, Init OFF (via ResidualFormulation::None)
-        let mut cfg_no_init = cfg_base;
-        cfg_no_init.include_j_therm = true;
-        cfg_no_init.residual = ResidualFormulation::None;
-        let res_no_init = PreparedDomain::new(&ctx, cfg_no_init)?
-            .evaluate_j(&snap, StepMetadata { step_index: 0 })?;
-        assert_eq!(res_no_init.stations[0].rings[1].j_therm, r_on.j_therm);
-        assert_eq!(res_no_init.stations[0].rings[1].j_init_or_j7_j8, 0.0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn unconstrained_uniform_thermal_expansion_yields_zero_k_and_t() -> Result<()> {
-        use crate::snapshot::analytical::AnalyticalSnapshot;
-        use fem::snapshot::GaussPointData;
-
-        // Minimal 2-ring symmetric half-space around crack tip (x=0, y=0):
-        // x in [-2, -1, 0, 1, 2], y in [0, 1, 2], z in [0, 1] (4x2x1 = 8 Hex8 elements).
-        let mut sym_ctx = FractureContext::default();
-        let node_id = |ix: u32, iy: u32, iz: u32| ix * 6 + iy * 2 + iz + 1;
-        for ix in 0..=4_u32 {
-            for iy in 0..=2_u32 {
-                for iz in 0..=1_u32 {
-                    sym_ctx.nodes.insert(
-                        node_id(ix, iy, iz),
-                        [ix as f64 - 2.0, iy as f64, iz as f64],
-                    );
-                }
-            }
-        }
-        let mut elem_id = 1_u32;
-        for ix in 0..4_u32 {
-            for iy in 0..2_u32 {
-                sym_ctx.elements.insert(
-                    elem_id,
-                    ElementEntry {
-                        kind: ElementKind::Hex8,
-                        nodes: vec![
-                            node_id(ix, iy, 0),
-                            node_id(ix + 1, iy, 0),
-                            node_id(ix + 1, iy + 1, 0),
-                            node_id(ix, iy + 1, 0),
-                            node_id(ix, iy, 1),
-                            node_id(ix + 1, iy, 1),
-                            node_id(ix + 1, iy + 1, 1),
-                            node_id(ix, iy + 1, 1),
-                        ],
-                        rule: Rule::Hex(2),
-                        young: 200_000.0,
-                        poisson: 0.3,
-                    },
-                );
-                elem_id += 1;
-            }
-        }
-
-        let eps_th = 1.2e-3;
-        let snap = AnalyticalSnapshot::from_fields(
-            &sym_ctx,
-            1.0,
-            1,
-            |xyz| GaussPointData {
-                xyz_ref: xyz,
-                f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                sigma: [0.0; 6],
-                w_elastic_0: 0.0,
-                w_plastic_0: 0.0,
-                plastic_strain: 0.0,
-                eps_thermal: [eps_th, eps_th, eps_th, 0.0, 0.0, 0.0],
-                eps_initial: [0.0; 6],
-            },
-            |xyz| [eps_th * xyz[0], eps_th * xyz[1], eps_th * xyz[2]],
-        )?;
-
-        for constraint in [PlaneConstraint::PlaneStrain, PlaneConstraint::PlaneStress] {
-            let cfg = DomainConfig {
-                front_nodes: vec![node_id(2, 0, 0), node_id(2, 0, 1)],
-                front_order: FrontOrder::Linear,
-                max_ring: 2,
-                summary_ring_range: (2, 2),
-                symmetry: SymmetryPlane::CrackPlaneX2,
-                plane_constraint: constraint,
-                ..DomainConfig::default()
-            };
-            let dom = PreparedDomain::new(&sym_ctx, cfg)?;
-            let res = dom.evaluate_all(&snap, StepMetadata { step_index: 0 })?;
-            for st in &res.stations {
-                assert!((st.e33 - eps_th).abs() < 1.0e-12);
-                let InteractionOutcome::Computed(ref int_res) = st.interaction else {
-                    return Err(FractureError::InvalidInput(
-                        "expected InteractionOutcome::Computed".to_string(),
-                    ));
-                };
-                // Without FrontEigenstrain subtraction, T_11 = T_33 ~ 342.9; with it, residual is
-                // purely coarse Hex(2) quadrature of the O(r^-1/2)/O(r^-1) aux fields (< 0.2% of E*eps_th).
-                assert!(int_res.k_i.abs() < 0.5, "k_i={}", int_res.k_i);
-                assert!(int_res.k_ii.abs() < 0.5, "k_ii={}", int_res.k_ii);
-                assert!(int_res.k_iii.abs() < 0.5, "k_iii={}", int_res.k_iii);
-                assert!(int_res.t_11.abs() < 0.5, "t_11={}", int_res.t_11);
-                assert!(int_res.t_33.abs() < 0.5, "t_33={}", int_res.t_33);
-            }
-        }
-
-        // Non-uniform thermal strain gradient populates i_mech/i_therm/i_init/i_face on rings.
-        let ctx = two_ring_hex8_ctx(200_000.0);
-        let snap_grad = AnalyticalSnapshot::from_fields(
-            &ctx,
-            1.0,
-            1,
-            |xyz| {
-                let e = eps_th * (1.0 + xyz[0]);
-                GaussPointData {
-                    xyz_ref: xyz,
-                    f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                    sigma: [0.0; 6],
-                    w_elastic_0: 0.0,
-                    w_plastic_0: 0.0,
-                    plastic_strain: 0.0,
-                    eps_thermal: [e, e, e, 0.0, 0.0, 0.0],
-                    eps_initial: [0.0; 6],
-                }
-            },
-            |_| [0.0; 3],
-        )?;
-        let cfg_grad = DomainConfig {
-            front_nodes: vec![1, 2],
-            front_order: FrontOrder::Linear,
-            max_ring: 2,
-            summary_ring_range: (1, 2),
-            ..DomainConfig::default()
-        };
-        let dom_grad = PreparedDomain::new(&ctx, cfg_grad)?;
-        let res_grad = dom_grad.evaluate_interaction(&snap_grad, StepMetadata { step_index: 0 })?;
-        let InteractionOutcome::Computed(ref int_grad) = res_grad.stations[0].interaction else {
-            return Err(FractureError::InvalidInput(
-                "expected InteractionOutcome::Computed".to_string(),
-            ));
-        };
-        assert!(int_grad.rings.iter().any(|r| {
-            r.i_therm.is_some_and(|v| v.iter().any(|&x| x.abs() > 1.0e-12))
-        }));
-
-        Ok(())
-    }
-}
+#[path = "driver/tests.rs"]
+mod tests;

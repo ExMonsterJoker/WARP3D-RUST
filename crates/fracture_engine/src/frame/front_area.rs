@@ -2,7 +2,7 @@
 
 use crate::frame::front::{CrackFront, FrontOrder};
 use crate::snapshot::context::FractureContext;
-use crate::{FractureError, Result};
+use crate::error::{FractureError, Result};
 
 /// Integrate the virtual crack-front advance area `A_q = ∫ q(s) ds` along `front`.
 pub fn compute_front_q_area(

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::Result;
+use crate::error::Result;
 use crate::domain::SmallStrainVolumeJBar;
 use crate::frame::front::{CrackFront, FrontOrder, SymmetryPlane};
 use crate::frame::triad::LocalTriad;

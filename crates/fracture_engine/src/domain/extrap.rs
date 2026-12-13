@@ -10,7 +10,7 @@ use model::ElementKind;
 
 use crate::frame::triad::LocalTriad;
 use crate::snapshot::context::{DomainSubsetCache, FractureContext};
-use crate::{FractureError, Result};
+use crate::error::{FractureError, Result};
 
 static HEX8_EXTRAP: OnceLock<[[f64; 8]; 8]> = OnceLock::new();
 static HEX20_LS_EXTRAP: OnceLock<[[f64; 27]; 20]> = OnceLock::new();

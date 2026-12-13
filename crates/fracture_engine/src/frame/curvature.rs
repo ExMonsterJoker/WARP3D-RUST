@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame::front::{CrackFront, FrontOrder};
 use crate::snapshot::context::{DomainSubsetCache, FractureContext};
-use crate::Result;
+use crate::error::Result;
 
 /// Curvature fitting mode (`di1dsf.f::di_calc_curvature`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

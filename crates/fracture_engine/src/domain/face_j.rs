@@ -15,10 +15,11 @@ use crate::frame::front::CrackFront;
 use crate::frame::triad::LocalTriad;
 use crate::result::KinematicsMode;
 use crate::snapshot::context::{
-    DomainSubsetCache, FaceLoadKinematics, FaceTractionField, FractureContext, TractionSpec,
+    CrackFaceLoad, DomainSubsetCache, ElementEntry, FaceLoadKinematics,
+    FaceTractionField, FractureContext, TractionSpec,
 };
 use crate::snapshot::quad_face_shape;
-use crate::{FractureError, Result};
+use crate::error::{FractureError, Result};
 
 /// Map 2D face natural coordinates `(xi_f, eta_f)` matching `ElementKind::Hex8/Hex20::faces()`
 /// to 3D hexahedron natural coordinates `[xi, eta, zeta]`.
@@ -67,34 +68,20 @@ pub fn evaluate_j_face_bar(
         let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
             FractureError::InvalidInput(format!("ring plan references missing element {elem_label}"))
         })?;
-
-        let n_nodes = entry.nodes.len();
-        let mut xyz_glob = Vec::with_capacity(n_nodes);
-        let mut xyz_local = Vec::with_capacity(n_nodes);
-        let mut u_glob = Vec::with_capacity(n_nodes);
-        let mut u_local = Vec::with_capacity(n_nodes);
-        for &n in &entry.nodes {
-            let p_g = ctx.node_coords(n)?;
-            xyz_glob.push(p_g);
-            xyz_local.push(triad.point_to_local(p_g));
-            let u_g = cache.displacement(n).ok_or_else(|| {
-                FractureError::InvalidInput(format!("cache missing displacement for node {n}"))
-            })?;
-            u_glob.push(u_g);
-            u_local.push(triad.vector_to_local(u_g));
-        }
+        let elem_data = collect_face_element_data(ctx, cache, triad, entry)?;
 
         let is_ring1 = ring1_elements.contains(&elem_label);
         let q_elem = element_q_values(
             entry,
-            &xyz_local,
+            &elem_data.xyz_local,
             ring_plan,
             front,
             is_ring1,
             front_q_order,
         );
 
-        let ave_x2 = xyz_local.iter().map(|p| p[1]).sum::<f64>() / (n_nodes as f64);
+        let n_nodes = entry.nodes.len();
+        let ave_x2 = elem_data.xyz_local.iter().map(|p| p[1]).sum::<f64>() / (n_nodes as f64);
 
         for &cf_idx in face_indices {
             let cf = &ctx.crack_faces[cf_idx];
@@ -115,167 +102,318 @@ pub fn evaluate_j_face_bar(
                 continue;
             }
 
-            let face_xyz_g: Vec<[f64; 3]> = local_face.iter().map(|&li| xyz_glob[li]).collect();
+            let face_xyz_g: Vec<[f64; 3]> =
+                local_face.iter().map(|&li| elem_data.xyz_glob[li]).collect();
             let follower_finite_strain = kinematics == KinematicsMode::FiniteStrain
                 && cf.kinematics == FaceLoadKinematics::DeformedFollower;
-            let face_xyz_def_g: Vec<[f64; 3]> = if follower_finite_strain {
-                local_face
-                    .iter()
-                    .map(|&li| {
-                        let p = xyz_glob[li];
-                        let u = u_glob[li];
-                        [p[0] + u[0], p[1] + u[1], p[2] + u[2]]
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let face_xyz_def_g = deformed_face_positions(
+                &elem_data.xyz_glob,
+                &elem_data.u_glob,
+                local_face,
+                follower_finite_strain,
+            );
 
             for &(eta_f, w_eta) in g4 {
                 for &(xi_f, w_xi) in g4 {
-                    let (n_f, dxi_f, deta_f) = quad_face_shape(local_face.len(), xi_f, eta_f)?;
-
-                    let mut xyz_g = [0.0_f64; 3];
-                    let mut t_xi_g = [0.0_f64; 3];
-                    let mut t_eta_g = [0.0_f64; 3];
-                    let mut gp_q = 0.0_f64;
-                    for (i, ((&p, &ni), (&dxi_i, &deta_i))) in face_xyz_g
-                        .iter()
-                        .zip(&n_f)
-                        .zip(dxi_f.iter().zip(&deta_f))
-                        .enumerate()
-                    {
-                        gp_q += ni * q_face[i];
-                        for k in 0..3 {
-                            xyz_g[k] += ni * p[k];
-                            t_xi_g[k] += dxi_i * p[k];
-                            t_eta_g[k] += deta_i * p[k];
-                        }
-                    }
-
-                    let cross_g = cross(t_xi_g, t_eta_g);
-                    let area_jac = norm(cross_g);
-                    if !area_jac.is_finite() || area_jac <= 0.0 {
-                        return Err(FractureError::InvalidInput(format!(
-                            "degenerate crack-face Jacobian on element {elem_label} face {}",
-                            cf.face_idx
-                        )));
-                    }
-                    let n_hat_g = cross_g.map(|c| c / area_jac);
-                    let n_hat_l = triad.vector_to_local(n_hat_g);
-                    if n_hat_l[1].abs() < 1.0e-6
-                        || (ave_x2.abs() > 1.0e-12 && ave_x2 * n_hat_l[1] >= 0.0)
-                    {
-                        return Err(FractureError::InvalidInput(format!(
-                            "inverted or non-crack-plane outward normal {:?} on element {elem_label} face {} (ave_x2={ave_x2:.3e})",
-                            n_hat_l, cf.face_idx
-                        )));
-                    }
-
-                    let t_da_g = if follower_finite_strain {
-                        let mut t_xi_def = [0.0_f64; 3];
-                        let mut t_eta_def = [0.0_f64; 3];
-                        for (p_def, (&dxi_i, &deta_i)) in
-                            face_xyz_def_g.iter().zip(dxi_f.iter().zip(&deta_f))
-                        {
-                            for k in 0..3 {
-                                t_xi_def[k] += dxi_i * p_def[k];
-                                t_eta_def[k] += deta_i * p_def[k];
-                            }
-                        }
-                        let cross_def = cross(t_xi_def, t_eta_def);
-                        let area_def = norm(cross_def);
-                        if !area_def.is_finite() || area_def <= 0.0 {
-                            return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                                format!(
-                                    "degenerate deformed crack-face Jacobian on element {elem_label} face {}",
-                                    cf.face_idx
-                                ),
-                            )));
-                        }
-                        let p_val = match &cf.traction {
-                            TractionSpec::UniformPressure(p) => *p,
-                            TractionSpec::Field(FaceTractionField::Pressure(p_fn)) => p_fn(xyz_g),
-                            _ => {
-                                return Err(FractureError::InvalidInput(format!(
-                                    "DeformedFollower crack-face load on element {elem_label} face {} requires scalar pressure",
-                                    cf.face_idx
-                                )));
-                            }
-                        };
-                        cross_def.map(|c| -scale * p_val * c)
-                    } else {
-                        let t_g = cf.traction.evaluate_traction(xyz_g, n_hat_g).map(|c| c * scale);
-                        t_g.map(|c| c * area_jac)
-                    };
+                    let gp = face_gp_interpolation(&face_xyz_g, local_face.len(), xi_f, eta_f, &q_face)?;
+                    let (n_hat_g, area_jac) = face_outward_normal(
+                        triad,
+                        gp.t_xi_g,
+                        gp.t_eta_g,
+                        elem_label,
+                        cf.face_idx,
+                        ave_x2,
+                    )?;
+                    let t_da_g = face_traction_da(
+                        follower_finite_strain,
+                        &face_xyz_def_g,
+                        &gp.dxi_f,
+                        &gp.deta_f,
+                        cf,
+                        gp.xyz_g,
+                        n_hat_g,
+                        area_jac,
+                        scale,
+                        elem_label,
+                    )?;
                     let t_da_l = triad.vector_to_local(t_da_g);
-
-                    let xi_3d = face_to_hex_xi(cf.face_idx, xi_f, eta_f)?;
-                    let shape = match entry.kind {
-                        ElementKind::Hex8 => hex8(xi_3d),
-                        ElementKind::Hex20 => hex20(xi_3d),
-                        other => {
-                            return Err(FractureError::InvalidInput(format!(
-                                "unsupported element kind {other:?}"
-                            )));
-                        }
-                    };
-
-                    let mut jac = [[0.0_f64; 3]; 3];
-                    for (a, &dn) in shape.derivatives().iter().enumerate() {
-                        for k in 0..3 {
-                            for m in 0..3 {
-                                jac[k][m] += xyz_local[a][k] * dn[m];
-                            }
-                        }
-                    }
-                    let Some((jac_inv, det_j)) = inverse3(&jac) else {
-                        return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                            format!("singular Jacobian in element {elem_label}"),
-                        )));
-                    };
-                    if det_j <= 0.0 {
-                        return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                            format!("non-positive det(J)={det_j:.3e} in element {elem_label}"),
-                        )));
-                    }
-
-                    let mut du_dx1 = [0.0_f64; 3];
-                    let mut du_dx3 = [0.0_f64; 3];
-                    for (a, &dn) in shape.derivatives().iter().enumerate() {
-                        let dn_dx0 =
-                            dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0];
-                        du_dx1[0] += dn_dx0 * u_local[a][0];
-                        du_dx1[1] += dn_dx0 * u_local[a][1];
-                        du_dx1[2] += dn_dx0 * u_local[a][2];
-
-                        if !matches!(curvature, CurvatureFit::Straight) {
-                            let dn_dx2 = dn[0] * jac_inv[0][2]
-                                + dn[1] * jac_inv[1][2]
-                                + dn[2] * jac_inv[2][2];
-                            du_dx3[0] += dn_dx2 * u_local[a][0];
-                            du_dx3[1] += dn_dx2 * u_local[a][1];
-                            du_dx3[2] += dn_dx2 * u_local[a][2];
-                        }
-                    }
-
-                    let t_dot_du = if matches!(curvature, CurvatureFit::Straight) {
-                        t_da_l[0] * du_dx1[0] + t_da_l[1] * du_dx1[1] + t_da_l[2] * du_dx1[2]
-                    } else {
-                        let xyz_l = triad.point_to_local(xyz_g);
-                        let (_, phi, _) = curvature.project_local(xyz_l, front_local_segments);
-                        let (s_phi, c_phi) = phi.sin_cos();
-                        t_da_l[0] * (du_dx1[0] * c_phi + du_dx3[0] * s_phi)
-                            + t_da_l[1] * (du_dx1[1] * c_phi + du_dx3[1] * s_phi)
-                            + t_da_l[2] * (du_dx1[2] * c_phi + du_dx3[2] * s_phi)
-                    };
-                    j_face_bar += -t_dot_du * gp_q * w_xi * w_eta;
+                    let (du_dx1, du_dx3) = displacement_gradients_at_face_gp(
+                        entry.kind,
+                        &elem_data.xyz_local,
+                        &elem_data.u_local,
+                        cf.face_idx,
+                        xi_f,
+                        eta_f,
+                        elem_label,
+                        curvature,
+                    )?;
+                    let t_dot_du = t_dot_du_dx1(
+                        t_da_l,
+                        du_dx1,
+                        du_dx3,
+                        curvature,
+                        triad,
+                        gp.xyz_g,
+                        front_local_segments,
+                    );
+                    j_face_bar += -t_dot_du * gp.gp_q * w_xi * w_eta;
                 }
             }
         }
     }
 
     Ok(j_face_bar)
+}
+
+struct FaceElementData {
+    xyz_glob: Vec<[f64; 3]>,
+    xyz_local: Vec<[f64; 3]>,
+    u_glob: Vec<[f64; 3]>,
+    u_local: Vec<[f64; 3]>,
+}
+
+fn collect_face_element_data(
+    ctx: &FractureContext,
+    cache: &DomainSubsetCache,
+    triad: &LocalTriad,
+    entry: &ElementEntry,
+) -> Result<FaceElementData> {
+    let n_nodes = entry.nodes.len();
+    let mut xyz_glob = Vec::with_capacity(n_nodes);
+    let mut xyz_local = Vec::with_capacity(n_nodes);
+    let mut u_glob = Vec::with_capacity(n_nodes);
+    let mut u_local = Vec::with_capacity(n_nodes);
+    for &n in &entry.nodes {
+        let p_g = ctx.node_coords(n)?;
+        xyz_glob.push(p_g);
+        xyz_local.push(triad.point_to_local(p_g));
+        let u_g = cache.displacement(n).ok_or_else(|| {
+            FractureError::InvalidInput(format!("cache missing displacement for node {n}"))
+        })?;
+        u_glob.push(u_g);
+        u_local.push(triad.vector_to_local(u_g));
+    }
+    Ok(FaceElementData {
+        xyz_glob,
+        xyz_local,
+        u_glob,
+        u_local,
+    })
+}
+
+fn deformed_face_positions(
+    xyz_glob: &[[f64; 3]],
+    u_glob: &[[f64; 3]],
+    local_face: &[usize],
+    follower_finite_strain: bool,
+) -> Vec<[f64; 3]> {
+    if !follower_finite_strain {
+        return Vec::new();
+    }
+    local_face
+        .iter()
+        .map(|&li| {
+            let p = xyz_glob[li];
+            let u = u_glob[li];
+            [p[0] + u[0], p[1] + u[1], p[2] + u[2]]
+        })
+        .collect()
+}
+
+struct FaceGp {
+    xyz_g: [f64; 3],
+    t_xi_g: [f64; 3],
+    t_eta_g: [f64; 3],
+    gp_q: f64,
+    dxi_f: Vec<f64>,
+    deta_f: Vec<f64>,
+}
+
+fn face_gp_interpolation(
+    face_xyz_g: &[[f64; 3]],
+    face_n: usize,
+    xi_f: f64,
+    eta_f: f64,
+    q_face: &[f64],
+) -> Result<FaceGp> {
+    let (n_f, dxi_f, deta_f) = quad_face_shape(face_n, xi_f, eta_f)?;
+    let mut xyz_g = [0.0_f64; 3];
+    let mut t_xi_g = [0.0_f64; 3];
+    let mut t_eta_g = [0.0_f64; 3];
+    let mut gp_q = 0.0_f64;
+    for (i, ((&p, &ni), (&dxi_i, &deta_i))) in face_xyz_g
+        .iter()
+        .zip(&n_f)
+        .zip(dxi_f.iter().zip(&deta_f))
+        .enumerate()
+    {
+        gp_q += ni * q_face[i];
+        for k in 0..3 {
+            xyz_g[k] += ni * p[k];
+            t_xi_g[k] += dxi_i * p[k];
+            t_eta_g[k] += deta_i * p[k];
+        }
+    }
+    Ok(FaceGp {
+        xyz_g,
+        t_xi_g,
+        t_eta_g,
+        gp_q,
+        dxi_f: dxi_f.to_vec(),
+        deta_f: deta_f.to_vec(),
+    })
+}
+
+fn face_outward_normal(
+    triad: &LocalTriad,
+    t_xi_g: [f64; 3],
+    t_eta_g: [f64; 3],
+    elem_label: u32,
+    face_idx: usize,
+    ave_x2: f64,
+) -> Result<([f64; 3], f64)> {
+    let cross_g = cross(t_xi_g, t_eta_g);
+    let area_jac = norm(cross_g);
+    if !area_jac.is_finite() || area_jac <= 0.0 {
+        return Err(FractureError::InvalidInput(format!(
+            "degenerate crack-face Jacobian on element {elem_label} face {face_idx}"
+        )));
+    }
+    let n_hat_g = cross_g.map(|c| c / area_jac);
+    let n_hat_l = triad.vector_to_local(n_hat_g);
+    if n_hat_l[1].abs() < 1.0e-6 || (ave_x2.abs() > 1.0e-12 && ave_x2 * n_hat_l[1] >= 0.0) {
+        return Err(FractureError::InvalidInput(format!(
+            "inverted or non-crack-plane outward normal {n_hat_l:?} on element {elem_label} face {face_idx} (ave_x2={ave_x2:.3e})"
+        )));
+    }
+    Ok((n_hat_g, area_jac))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn face_traction_da(
+    follower_finite_strain: bool,
+    face_xyz_def_g: &[[f64; 3]],
+    dxi_f: &[f64],
+    deta_f: &[f64],
+    cf: &CrackFaceLoad,
+    xyz_g: [f64; 3],
+    n_hat_g: [f64; 3],
+    area_jac: f64,
+    scale: f64,
+    elem_label: u32,
+) -> Result<[f64; 3]> {
+    if follower_finite_strain {
+        let mut t_xi_def = [0.0_f64; 3];
+        let mut t_eta_def = [0.0_f64; 3];
+        for (p_def, (&dxi_i, &deta_i)) in face_xyz_def_g.iter().zip(dxi_f.iter().zip(deta_f)) {
+            for k in 0..3 {
+                t_xi_def[k] += dxi_i * p_def[k];
+                t_eta_def[k] += deta_i * p_def[k];
+            }
+        }
+        let cross_def = cross(t_xi_def, t_eta_def);
+        let area_def = norm(cross_def);
+        if !area_def.is_finite() || area_def <= 0.0 {
+            return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!(
+                "degenerate deformed crack-face Jacobian on element {elem_label} face {}",
+                cf.face_idx
+            ))));
+        }
+        let p_val = match &cf.traction {
+            TractionSpec::UniformPressure(p) => *p,
+            TractionSpec::Field(FaceTractionField::Pressure(p_fn)) => p_fn(xyz_g),
+            _ => {
+                return Err(FractureError::InvalidInput(format!(
+                    "DeformedFollower crack-face load on element {elem_label} face {} requires scalar pressure",
+                    cf.face_idx
+                )));
+            }
+        };
+        Ok(cross_def.map(|c| -scale * p_val * c))
+    } else {
+        let t_g = cf.traction.evaluate_traction(xyz_g, n_hat_g).map(|c| c * scale);
+        Ok(t_g.map(|c| c * area_jac))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn displacement_gradients_at_face_gp(
+    kind: ElementKind,
+    xyz_local: &[[f64; 3]],
+    u_local: &[[f64; 3]],
+    face_idx: usize,
+    xi_f: f64,
+    eta_f: f64,
+    elem_label: u32,
+    curvature: &CurvatureFit,
+) -> Result<([f64; 3], [f64; 3])> {
+    let xi_3d = face_to_hex_xi(face_idx, xi_f, eta_f)?;
+    let shape = match kind {
+        ElementKind::Hex8 => hex8(xi_3d),
+        ElementKind::Hex20 => hex20(xi_3d),
+        other => {
+            return Err(FractureError::InvalidInput(format!(
+                "unsupported element kind {other:?}"
+            )));
+        }
+    };
+
+    let mut jac = [[0.0_f64; 3]; 3];
+    for (a, &dn) in shape.derivatives().iter().enumerate() {
+        for k in 0..3 {
+            for m in 0..3 {
+                jac[k][m] += xyz_local[a][k] * dn[m];
+            }
+        }
+    }
+    let Some((jac_inv, det_j)) = inverse3(&jac) else {
+        return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!(
+            "singular Jacobian in element {elem_label}"
+        ))));
+    };
+    if det_j <= 0.0 {
+        return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!(
+            "non-positive det(J)={det_j:.3e} in element {elem_label}"
+        ))));
+    }
+
+    let mut du_dx1 = [0.0_f64; 3];
+    let mut du_dx3 = [0.0_f64; 3];
+    for (a, &dn) in shape.derivatives().iter().enumerate() {
+        let dn_dx0 = dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0];
+        du_dx1[0] += dn_dx0 * u_local[a][0];
+        du_dx1[1] += dn_dx0 * u_local[a][1];
+        du_dx1[2] += dn_dx0 * u_local[a][2];
+
+        if !matches!(curvature, CurvatureFit::Straight) {
+            let dn_dx2 = dn[0] * jac_inv[0][2] + dn[1] * jac_inv[1][2] + dn[2] * jac_inv[2][2];
+            du_dx3[0] += dn_dx2 * u_local[a][0];
+            du_dx3[1] += dn_dx2 * u_local[a][1];
+            du_dx3[2] += dn_dx2 * u_local[a][2];
+        }
+    }
+    Ok((du_dx1, du_dx3))
+}
+
+fn t_dot_du_dx1(
+    t_da_l: [f64; 3],
+    du_dx1: [f64; 3],
+    du_dx3: [f64; 3],
+    curvature: &CurvatureFit,
+    triad: &LocalTriad,
+    xyz_g: [f64; 3],
+    front_local_segments: &[([f64; 3], [f64; 3])],
+) -> f64 {
+    if matches!(curvature, CurvatureFit::Straight) {
+        t_da_l[0] * du_dx1[0] + t_da_l[1] * du_dx1[1] + t_da_l[2] * du_dx1[2]
+    } else {
+        let xyz_l = triad.point_to_local(xyz_g);
+        let (_, phi, _) = curvature.project_local(xyz_l, front_local_segments);
+        let (s_phi, c_phi) = phi.sin_cos();
+        t_da_l[0] * (du_dx1[0] * c_phi + du_dx3[0] * s_phi)
+            + t_da_l[1] * (du_dx1[1] * c_phi + du_dx3[1] * s_phi)
+            + t_da_l[2] * (du_dx1[2] * c_phi + du_dx3[2] * s_phi)
+    }
 }
 
 /// Deprecated small-strain wrapper; use [`evaluate_j_face_bar`].

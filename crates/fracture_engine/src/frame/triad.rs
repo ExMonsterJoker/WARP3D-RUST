@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame::front::{CrackFront, FrontOrder};
 use crate::snapshot::context::FractureContext;
-use crate::{FractureError, Result};
+use crate::error::{FractureError, Result};
 
 /// Hint disambiguating the crack-advance direction `+X_1` in the crack plane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -9,7 +9,7 @@ use fem::snapshot::{GaussPointData, GaussPointSnapshot};
 use model::ElementKind;
 use serde::{Deserialize, Serialize};
 
-use crate::{FractureError, Result};
+use crate::error::{FractureError, Result};
 
 /// Static element metadata required by `fracture_engine`.
 #[derive(Debug, Clone, PartialEq)]

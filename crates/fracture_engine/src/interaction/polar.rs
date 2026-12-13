@@ -1,7 +1,7 @@
 //! Closest-point polar coordinates `(r, theta)` on straight and curved crack fronts (`dielem_b.f`).
 
 use crate::frame::curvature::CurvatureFit;
-use crate::{FractureError, Result};
+use crate::error::{FractureError, Result};
 
 /// Local polar coordinates `(r, theta)` relative to the closest point on the crack front.
 #[derive(Debug, Clone, Copy, PartialEq)]

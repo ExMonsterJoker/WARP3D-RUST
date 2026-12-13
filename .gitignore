@@ -2,3 +2,5 @@
 /target/
 /artifacts/
 /Docs/demos/
+.archify
+/Docs/architecture/
