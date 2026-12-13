@@ -1,7 +1,7 @@
 # Fracture-Mechanics-in-Rust — Workspace Agent Rules
 
 ## 1. Architecture & Scope Invariants (DOC-02)
-- **Reuse Layer 1A — NEVER rewrite core 3D FEA from WARP3D Fortran:** Depend on `fieldcraft-WARP3D` (`develop`, commit `eeea6683`) crates (`crates/fem`, `crates/solver`, `crates/model`) for Hex8/Hex20, mixed pressure-displacement (`hybrid.rs`), small/finite-strain J2 plasticity (`plasticity.rs`, `elastoplastic.rs`), thermal loads, follower pressure, and sparse Cholesky/LDLT Newton-Raphson.
+- **Reuse Layer 1A — NEVER rewrite core 3D FEA from WARP3D Fortran:** Depend on `fieldcraft-WARP3D` (`feat/layer1a-fracture-patches`, commit `326ec9a6`) crates (`crates/fem`, `crates/solver`, `crates/model`) for Hex8/Hex20, mixed pressure-displacement (`hybrid.rs`), small/finite-strain J2 plasticity (`plasticity.rs`, `elastoplastic.rs`), thermal loads, follower pressure, and sparse Cholesky/LDLT Newton-Raphson.
 - **Limit Layer 1A edits to 3 surgical patches only:** (1) Reference-volume mechanical stress-work density `W_mech,0 = W_e,0 + W_p,0` per unit reference volume `dV_0` (persisted in `elastoplastic.rs` history + closed-form `W_e,0`), (2) nonlinear Step-0 self-equilibrating `initial_stress` and incompatible `eigenstrain`, and (3) a lazy, read-only `GaussPointSnapshot` post-processing trait (`F`, `sigma`, `W_mech,0`, `eps_th`, `eps_0`, `u`).
 - **Focus net-new porting strictly on:**
   - `crates/fracture_engine`: 11 WARP3D `di*` domain & interaction integral Fortran files (`didriv.f`..`dicmj.f`).
@@ -25,6 +25,6 @@
 - Gap Analysis (DOC-02): @Docs/gap_analysis_doc02.md
 - Benchmark Plan (DOC-06): @Docs/benchmark_verification_plan_doc06.md
 
-## 5. Reference local repository (Read On Demand Only)
-- FieldCraft (FieldCraft-Warp3d) : C:\Users\Lenovo\Documents\Claude Code\fieldcraft-WARP3D
-- Warp3d : C:\Users\Lenovo\Documents\Claude Code\WARP3D\warp3d_distribution_18.5_5120
+## 5. Reference local repositories (Read On Demand Only, if checked out as siblings)
+- FieldCraft (`fieldcraft-WARP3D`): `../fieldcraft-WARP3D`
+- WARP3D 18.5.0 distribution: `../WARP3D/warp3d_distribution_18.5_5120`

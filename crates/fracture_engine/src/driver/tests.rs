@@ -232,14 +232,19 @@ fn mechanical_only_and_combined_face_thermal_guards() -> Result<()> {
     ctx_init.initial_stress_active = true;
     let dom_init = PreparedDomain::new(&ctx_init, cfg.clone())?;
     let snap_clean = AnalyticalSnapshot::from_fields(&ctx_init, 1.0, 1, zero_gp, |_| [0.0; 3])?;
+    let err_init = dom_init.evaluate_interaction(&snap_clean, StepMetadata { step_index: 0 });
     assert!(matches!(
-        dom_init.evaluate_interaction(&snap_clean, StepMetadata { step_index: 0 }),
-        Err(FractureError::MechanicalOnlyViolation(_))
+        err_init,
+        Err(FractureError::MechanicalOnlyViolation(ref diag))
+            if !diag.blocking_reasons().is_empty()
+                && diag.blocking_reasons() == vec![crate::error::MechanicalOnlyReason::InitialStress]
     ));
     let res_init = dom_init.evaluate_all(&snap_clean, StepMetadata { step_index: 0 })?;
     assert!(matches!(
         res_init.stations[0].interaction,
-        InteractionOutcome::Inapplicable(_)
+        InteractionOutcome::Inapplicable(ref diag)
+            if !diag.blocking_reasons().is_empty()
+                && diag.blocking_reasons() == vec![crate::error::MechanicalOnlyReason::InitialStress]
     ));
 
     // 6: InitialStateBaseline present
@@ -580,6 +585,101 @@ fn unconstrained_uniform_thermal_expansion_yields_zero_k_and_t() -> Result<()> {
     assert!(int_grad.rings.iter().any(|r| {
         r.i_therm.is_some_and(|v| v.iter().any(|&x| x.abs() > 1.0e-12))
     }));
+
+    Ok(())
+}
+
+#[test]
+fn pointwise_quadratic_tangent_override_keys_by_station_index() -> Result<()> {
+    // 2-element Hex8 strip along x in [0, 2], y in [0, 1], z in [0, 1] with FrontOrder::Quadratic
+    // front [1, 3, 2] (front_idx = 0, 1, 2 -> corner stations c_pos = 0 -> front_idx 0, c_pos = 1 -> front_idx 2).
+    let mut ctx = FractureContext::default();
+    for ix in 0..=2 {
+        for iy in 0..=1 {
+            for iz in 0..=1 {
+                let id = (ix * 4 + iy * 2 + iz + 1) as u32;
+                ctx.nodes.insert(id, [ix as f64, iy as f64, iz as f64]);
+            }
+        }
+    }
+    let n = |ix: u32, iy: u32, iz: u32| ix * 4 + iy * 2 + iz + 1;
+    // Extra midside node along the crack front at (0, 0, 0.5) so FrontOrder::Quadratic has 3 front nodes.
+    ctx.nodes.insert(100, [0.0, 0.0, 0.5]);
+    ctx.elements.insert(
+        1,
+        ElementEntry {
+            kind: ElementKind::Hex8,
+            nodes: vec![
+                n(0, 0, 0),
+                n(1, 0, 0),
+                n(1, 1, 0),
+                n(0, 1, 0),
+                n(0, 0, 1),
+                n(1, 0, 1),
+                n(1, 1, 1),
+                n(0, 1, 1),
+            ],
+            rule: Rule::Hex(2),
+            young: 200_000.0,
+            poisson: 0.3,
+        },
+    );
+    ctx.elements.insert(
+        2,
+        ElementEntry {
+            kind: ElementKind::Hex8,
+            nodes: vec![
+                n(1, 0, 0),
+                n(2, 0, 0),
+                n(2, 1, 0),
+                n(1, 1, 0),
+                n(1, 0, 1),
+                n(2, 0, 1),
+                n(2, 1, 1),
+                n(1, 1, 1),
+            ],
+            rule: Rule::Hex(2),
+            young: 200_000.0,
+            poisson: 0.3,
+        },
+    );
+
+    let custom_t = [0.3, 0.0, 0.9539392014169457];
+    let mut overrides = BTreeMap::new();
+    overrides.insert(1_usize, custom_t);
+
+    let cfg = DomainConfig {
+        front_nodes: vec![n(0, 0, 0), 100, n(0, 0, 1)],
+        front_order: FrontOrder::Quadratic,
+        q_profile: QProfile::PointwiseStation {
+            style: PointwiseStyle::Auto,
+            order: FrontQOrder::Linear,
+            include_midside_stations: false,
+        },
+        tangent_override: Some(overrides),
+        max_ring: 2,
+        summary_ring_range: (1, 2),
+        ..DomainConfig::default()
+    };
+
+    let dom = PreparedDomain::new(&ctx, cfg.clone())?;
+    assert_eq!(dom.stations.len(), 2);
+    assert_eq!(dom.stations[0].station_index, 0);
+    assert_eq!(dom.stations[1].station_index, 1);
+
+    // Station 0 keeps geometric tangent +Z
+    assert!((dom.stations[0].triad.axes[2][2] - 1.0).abs() < 1e-12);
+    // Station 1 (front_idx = 2) picks up tangent_override keyed by station_index = 1
+    assert!((dom.stations[1].triad.axes[2][0] - custom_t[0]).abs() < 1e-12);
+    assert!((dom.stations[1].triad.axes[2][2] - custom_t[2]).abs() < 1e-12);
+
+    // Zero override on station 1 must fail fast with DegenerateFront
+    let mut bad_cfg = cfg;
+    bad_cfg.tangent_override = Some(BTreeMap::from([(1_usize, [0.0, 0.0, 0.0])]));
+    assert!(matches!(
+        PreparedDomain::new(&ctx, bad_cfg),
+        Err(FractureError::DegenerateFront(_))
+    ));
 
     Ok(())
 }

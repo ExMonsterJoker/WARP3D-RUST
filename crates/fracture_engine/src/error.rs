@@ -37,6 +37,7 @@ impl fmt::Display for FiniteStrainConflict {
 pub enum MechanicalOnlyReason {
     Plasticity,
     InitialStateJ7J8,
+    InitialStress,
     FiniteStrain,
 }
 
@@ -45,6 +46,7 @@ impl fmt::Display for MechanicalOnlyReason {
         match self {
             Self::Plasticity => f.write_str("plasticity"),
             Self::InitialStateJ7J8 => f.write_str("initial_state_j7_j8"),
+            Self::InitialStress => f.write_str("initial_stress"),
             Self::FiniteStrain => f.write_str("finite_strain"),
         }
     }
@@ -76,6 +78,9 @@ impl MechanicalOnlyDiagnostic {
         }
         if self.initial_state_j7_j8_active {
             reasons.push(MechanicalOnlyReason::InitialStateJ7J8);
+        }
+        if self.initial_stress_active {
+            reasons.push(MechanicalOnlyReason::InitialStress);
         }
         if self.finite_strain_active {
             reasons.push(MechanicalOnlyReason::FiniteStrain);

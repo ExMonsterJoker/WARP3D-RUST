@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame::front::{CrackFront, FrontOrder};
 use crate::snapshot::context::{DomainSubsetCache, FractureContext};
-use crate::error::Result;
+use crate::error::{FractureError, Result};
 
 /// Curvature fitting mode (`di1dsf.f::di_calc_curvature`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -346,8 +346,8 @@ pub fn compute_e33(
                 let n1 = front.front_nodes[idx[1]];
                 let p0 = ctx.node_coords(n0)?;
                 let p1 = ctx.node_coords(n1)?;
-                let u0 = cache.displacement(n0).unwrap_or([0.0; 3]);
-                let u1 = cache.displacement(n1).unwrap_or([0.0; 3]);
+                let u0 = front_node_displacement(cache, n0)?;
+                let u1 = front_node_displacement(cache, n1)?;
                 let q0 = fem::frame::add(p0, u0);
                 let q1 = fem::frame::add(p1, u1);
                 len_undisp += fem::frame::norm(fem::frame::sub(p1, p0));
@@ -364,9 +364,9 @@ pub fn compute_e33(
                 let p0 = ctx.node_coords(n0)?;
                 let p1 = ctx.node_coords(n1)?;
                 let p2 = ctx.node_coords(n2)?;
-                let q0 = fem::frame::add(p0, cache.displacement(n0).unwrap_or([0.0; 3]));
-                let q1 = fem::frame::add(p1, cache.displacement(n1).unwrap_or([0.0; 3]));
-                let q2 = fem::frame::add(p2, cache.displacement(n2).unwrap_or([0.0; 3]));
+                let q0 = fem::frame::add(p0, front_node_displacement(cache, n0)?);
+                let q1 = fem::frame::add(p1, front_node_displacement(cache, n1)?);
+                let q2 = fem::frame::add(p2, front_node_displacement(cache, n2)?);
 
                 for &(xi, w) in g4 {
                     let dsf = [xi - 0.5, -2.0 * xi, xi + 0.5];
@@ -383,6 +383,12 @@ pub fn compute_e33(
         return Ok(0.0);
     }
     Ok((len_disp - len_undisp) / len_undisp)
+}
+
+fn front_node_displacement(cache: &DomainSubsetCache, node: u32) -> Result<[f64; 3]> {
+    cache.displacement(node).ok_or_else(|| {
+        FractureError::InvalidInput(format!("cache missing displacement for front node {node}"))
+    })
 }
 
 #[cfg(test)]

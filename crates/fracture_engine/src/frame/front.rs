@@ -172,18 +172,12 @@ fn compute_arc_lengths(ctx: &FractureContext, front: &CrackFront) -> Result<(Vec
                 let p1 = ctx.node_coords(front.front_nodes[idx[1]])?;
                 let p2 = ctx.node_coords(front.front_nodes[idx[2]])?;
                 let mut seg_len = 0.0_f64;
-                let mut half_len = 0.0_f64;
                 for &(xi, w) in g3 {
                     let dsf = [xi - 0.5, -2.0 * xi, xi + 0.5];
                     let dx = [0, 1, 2].map(|c| dsf[0] * p0[c] + dsf[1] * p1[c] + dsf[2] * p2[c]);
                     let dl = fem::frame::norm(dx);
                     seg_len += dl * w;
-                    if xi <= 0.0 {
-                        // Approximate midpoint arc length on [-1, 0]
-                        half_len += dl * w * 0.5;
-                    }
                 }
-                let _ = half_len;
                 s[idx[1]] = total + 0.5 * seg_len;
                 total += seg_len;
                 if idx[2] != 0 {

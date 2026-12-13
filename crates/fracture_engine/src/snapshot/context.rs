@@ -250,6 +250,44 @@ impl FractureContext {
                     cf.elem_label, cf.face_idx
                 )));
             }
+            match &cf.traction {
+                TractionSpec::UniformPressure(p) if !p.is_finite() => {
+                    return Err(FractureError::InvalidInput(format!(
+                        "crack-face load on element {} face {} has non-finite pressure {p}",
+                        cf.elem_label, cf.face_idx
+                    )));
+                }
+                TractionSpec::UniformTraction(t) if t.iter().any(|c| !c.is_finite()) => {
+                    return Err(FractureError::InvalidInput(format!(
+                        "crack-face load on element {} face {} has non-finite traction",
+                        cf.elem_label, cf.face_idx
+                    )));
+                }
+                _ => {}
+            }
+            if let LoadSchedule::PiecewiseLinear(pts) = &cf.schedule {
+                for (idx, &[t, f]) in pts.iter().enumerate() {
+                    if !t.is_finite() || !f.is_finite() {
+                        return Err(FractureError::UnsupportedLoadSchedule {
+                            load_name: format!("elem_{}_face_{}", cf.elem_label, cf.face_idx),
+                            reason: format!(
+                                "PiecewiseLinear point {idx} has non-finite [fraction, factor] = [{t}, {f}]"
+                            ),
+                        });
+                    }
+                }
+                for (idx, win) in pts.windows(2).enumerate() {
+                    if win[1][0] < win[0][0] {
+                        return Err(FractureError::UnsupportedLoadSchedule {
+                            load_name: format!("elem_{}_face_{}", cf.elem_label, cf.face_idx),
+                            reason: format!(
+                                "PiecewiseLinear fractions are not monotonic at index {idx}: {} > {}",
+                                win[0][0], win[1][0]
+                            ),
+                        });
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -463,6 +501,34 @@ mod tests {
             )
             .validate(),
             Err(FractureError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn piecewise_linear_schedule_validation() {
+        let mut ctx = single_hex8_ctx(
+            TractionSpec::UniformPressure(10.0),
+            FaceLoadKinematics::ReferenceDead,
+        );
+        // Valid non-decreasing schedule (including a step jump at t = 0.5)
+        ctx.crack_faces[0].schedule =
+            LoadSchedule::PiecewiseLinear(vec![[0.0, 0.0], [0.5, 0.5], [0.5, 1.0], [1.0, 1.0]]);
+        assert!(ctx.validate().is_ok());
+
+        // Non-monotonic fraction rejected
+        ctx.crack_faces[0].schedule =
+            LoadSchedule::PiecewiseLinear(vec![[0.0, 0.0], [0.8, 0.8], [0.4, 1.0]]);
+        assert!(matches!(
+            ctx.validate(),
+            Err(FractureError::UnsupportedLoadSchedule { .. })
+        ));
+
+        // Non-finite point rejected
+        ctx.crack_faces[0].schedule =
+            LoadSchedule::PiecewiseLinear(vec![[0.0, 0.0], [f64::NAN, 1.0]]);
+        assert!(matches!(
+            ctx.validate(),
+            Err(FractureError::UnsupportedLoadSchedule { .. })
         ));
     }
 }

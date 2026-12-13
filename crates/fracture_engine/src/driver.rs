@@ -866,12 +866,9 @@ fn build_uniform_station(
     }
     let origin = ctx.node_coords(front.front_nodes[0])?;
     let p_last = ctx.node_coords(front.front_nodes[front.front_nodes.len() - 1])?;
-    let t_raw = if let Some(overrides) = &config.tangent_override
-        && let Some(&t) = overrides.get(&0)
-    {
-        t
-    } else {
-        fem::frame::sub(p_last, origin)
+    let t_raw = match resolve_tangent_override(config.tangent_override.as_ref(), 0)? {
+        Some(t) => t,
+        None => fem::frame::sub(p_last, origin),
     };
     let hint_vec = config.advance_hint.resolve_for_station(0, origin)?;
     let triad = LocalTriad::from_normal_and_tangent(
@@ -914,6 +911,23 @@ fn build_uniform_station(
     ))
 }
 
+fn resolve_tangent_override(
+    overrides: Option<&BTreeMap<usize, [f64; 3]>>,
+    station_index: usize,
+) -> Result<Option<[f64; 3]>> {
+    let Some(overrides) = overrides else {
+        return Ok(None);
+    };
+    let Some(&t) = overrides.get(&station_index) else {
+        return Ok(None);
+    };
+    fem::frame::unit(t).map(Some).ok_or_else(|| {
+        FractureError::DegenerateFront(format!(
+            "tangent_override for station {station_index} is zero or non-finite"
+        ))
+    })
+}
+
 fn pointwise_target_corners(style: PointwiseStyle, n_corners: usize) -> Result<Vec<usize>> {
     match style {
         PointwiseStyle::Auto => Ok((0..n_corners).collect()),
@@ -942,12 +956,10 @@ fn build_pointwise_station(
     let front_idx = corners[c_pos];
     let front_node = front.front_nodes[front_idx];
     let origin = ctx.node_coords(front_node)?;
-    let t_raw = compute_station_tangent(
-        front,
-        ctx,
-        front_idx,
-        config.tangent_override.as_ref(),
-    )?;
+    let t_raw = match resolve_tangent_override(config.tangent_override.as_ref(), c_pos)? {
+        Some(t) => t,
+        None => compute_station_tangent(front, ctx, front_idx, None)?,
+    };
     let hint_vec = config.advance_hint.resolve_for_station(c_pos, origin)?;
     let triad = LocalTriad::from_normal_and_tangent(
         origin,

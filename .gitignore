@@ -4,3 +4,4 @@
 /Docs/demos/
 .archify
 /Docs/architecture/
+.agents/mcp_config.json

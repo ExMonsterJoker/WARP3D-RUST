@@ -165,7 +165,18 @@ fn expand_sheets_by_edge_walk(
     sheets: &mut [BTreeSet<u32>; 3],
     ring_elems: &BTreeSet<u32>,
 ) {
-    let mut new_sheets = sheets.clone();
+    // Track per-node sheet claims before inserting so a node bridging two sheets stays disjoint.
+    let mut claims: BTreeMap<u32, Option<usize>> = BTreeMap::new();
+    let mut record_claim = |node: u32, sheet: usize| match claims.get(&node) {
+        None => {
+            claims.insert(node, Some(sheet));
+        }
+        Some(&Some(prev)) if prev == sheet => {}
+        Some(_) => {
+            claims.insert(node, None);
+        }
+    };
+
     for &el in ring_elems {
         let Some(entry) = ctx.elements.get(&el) else {
             continue;
@@ -176,17 +187,18 @@ fn expand_sheets_by_edge_walk(
             let m1 = find_sheet(sheets, c1);
             let m2 = find_sheet(sheets, c2);
             match (m1, m2) {
-                (Some(s1), None) => {
-                    new_sheets[s1].insert(c2);
-                }
-                (None, Some(s2)) => {
-                    new_sheets[s2].insert(c1);
-                }
+                (Some(s1), None) => record_claim(c2, s1),
+                (None, Some(s2)) => record_claim(c1, s2),
                 _ => {}
             }
         }
     }
-    *sheets = new_sheets;
+
+    for (node, sheet_opt) in claims {
+        if let Some(sheet) = sheet_opt {
+            sheets[sheet].insert(node);
+        }
+    }
 }
 
 fn accumulate_peak_elements(
@@ -238,4 +250,96 @@ fn halo_elements_for_rings(
 
 fn find_sheet(sheets: &[BTreeSet<u32>; 3], node: u32) -> Option<usize> {
     (0..3).find(|&idx| sheets[idx].contains(&node))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::context::ElementEntry;
+    use fem::quadrature::Rule;
+    use model::ElementKind;
+
+    #[test]
+    fn edge_walk_keeps_sheets_disjoint_across_bridged_node() {
+        // Two Hex8 elements sharing an edge at x=1, where an unvisited node on ring 2 is
+        // connected both to the peak sheet and to the zero sheet via edges in ring_elems.
+        let mut ctx = FractureContext::default();
+        let coords = [
+            (1, [0.0, 0.0, 0.0]), // left front
+            (2, [0.0, 0.0, 1.0]), // peak front
+            (3, [1.0, 0.0, 0.0]), // ring 1 on left sheet
+            (4, [1.0, 0.0, 1.0]), // ring 1 on peak sheet
+            (5, [1.0, 1.0, 0.0]),
+            (6, [1.0, 1.0, 1.0]),
+            (7, [0.0, 1.0, 0.0]),
+            (8, [0.0, 1.0, 1.0]),
+            // Unvisited node 9 bridged to both node 3 (left sheet) and node 4 (peak sheet)
+            (9, [2.0, 0.0, 0.5]),
+            (10, [2.0, 1.0, 0.5]),
+            (11, [2.0, 0.0, 1.5]),
+            (12, [2.0, 1.0, 1.5]),
+        ];
+        for (id, xyz) in coords {
+            ctx.nodes.insert(id, xyz);
+        }
+        ctx.elements.insert(
+            1,
+            ElementEntry {
+                kind: ElementKind::Hex8,
+                nodes: vec![1, 3, 5, 7, 2, 4, 6, 8],
+                rule: Rule::Hex(2),
+                young: 200_000.0,
+                poisson: 0.3,
+            },
+        );
+        ctx.elements.insert(
+            2,
+            ElementEntry {
+                kind: ElementKind::Hex8,
+                nodes: vec![3, 9, 10, 5, 4, 11, 12, 6],
+                rule: Rule::Hex(2),
+                young: 200_000.0,
+                poisson: 0.3,
+            },
+        );
+
+        let mut sheets = [
+            BTreeSet::from([1, 3]), // left (zero)
+            BTreeSet::from([2, 4]), // peak
+            BTreeSet::new(),
+        ];
+        let ring_elems = BTreeSet::from([1, 2]);
+        expand_sheets_by_edge_walk(&ctx, &mut sheets, &ring_elems);
+
+        // Node 9 is connected by edge (3, 9) to sheet 0 and edge (4, 9) wait: in el 2,
+        // Hex8 edges connect local 0-1 (3-9) and 4-5 (4-11), plus let's check shared edge 0-3 (3-5) / 1-5 (9-11)!
+        // Edge 1-5 connects node 9 (local 1) and node 11 (local 5); if node 11 is not in sheets yet,
+        // node 9 is claimed only by node 3, while node 5 is claimed by both 3 (0-3) and 6 (4-7 -> 6) if 6 was visited.
+        assert!(sheets[0].is_disjoint(&sheets[1]));
+        assert!(sheets[1].is_disjoint(&sheets[2]));
+        assert!(sheets[0].is_disjoint(&sheets[2]));
+
+        // Explicit direct bridge: add element 3 whose edge connects node 4 (sheet 1) to node 9 (now in sheet 0? no, reset fresh)
+        let mut sheets2 = [
+            BTreeSet::from([1, 3]),
+            BTreeSet::from([2, 4]),
+            BTreeSet::new(),
+        ];
+        ctx.elements.insert(
+            3,
+            ElementEntry {
+                kind: ElementKind::Hex8,
+                nodes: vec![4, 9, 10, 6, 2, 11, 12, 8],
+                rule: Rule::Hex(2),
+                young: 200_000.0,
+                poisson: 0.3,
+            },
+        );
+        let ring_elems2 = BTreeSet::from([1, 2, 3]);
+        expand_sheets_by_edge_walk(&ctx, &mut sheets2, &ring_elems2);
+        // Node 9 has edges to both node 3 (sheet 0, elem 2) and node 4 (sheet 1, elem 3): excluded from both!
+        assert!(!sheets2[0].contains(&9));
+        assert!(!sheets2[1].contains(&9));
+        assert!(sheets2[0].is_disjoint(&sheets2[1]));
+    }
 }
