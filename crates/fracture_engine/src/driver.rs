@@ -10,7 +10,8 @@ use crate::assemble::{
     effective_modulus, symmetry_factor,
 };
 use crate::domain::extrap::{
-    extrapolate_scalar_halo, extrapolate_small_strain_halo, extrapolate_voigt6_halo,
+    extrapolate_effective_initial_eigenstrain_halo, extrapolate_scalar_halo,
+    extrapolate_small_strain_halo, extrapolate_voigt6_halo,
 };
 use crate::domain::face_j::evaluate_j_face_bar;
 use crate::domain::j_integral::{
@@ -248,13 +249,7 @@ impl PreparedDomain {
         self.check_mechanical_only(&cache)
             .map_err(FractureError::MechanicalOnlyViolation)?;
 
-        let want_j_init = matches!(
-            self.config.residual,
-            ResidualFormulation::EigenstrainGradient {
-                include_j_init: true
-            }
-        );
-        let eig = self.prepare_halo_eigenstrains(&cache, self.config.include_j_therm, want_j_init)?;
+        let eig = self.prepare_interaction_eigenstrains(&cache, None)?;
         self.check_interaction_eigenstrain_consistency(&eig)?;
 
         let mut station_results = Vec::with_capacity(self.stations.len());
@@ -306,6 +301,7 @@ impl PreparedDomain {
                 }
             }
             Ok(()) => {
+                let eig = self.prepare_interaction_eigenstrains(&cache, Some(eig))?;
                 self.check_interaction_eigenstrain_consistency(&eig)?;
                 for (st_prep, st_res) in self.stations.iter().zip(&mut step_res.stations) {
                     let int_res = self.evaluate_station_interaction(
@@ -413,17 +409,7 @@ impl PreparedDomain {
         }
 
         let nodal_eps_thermal = if want_j_therm && has_nonzero_thermal {
-            Some(extrapolate_voigt6_halo(&self.ctx, &self.halo_elements, |el, g| {
-                cache
-                    .gauss_points(el)
-                    .and_then(|pts| pts.get(g))
-                    .map(|gp| gp.eps_thermal)
-                    .ok_or_else(|| {
-                        FractureError::InvalidInput(format!(
-                            "cache missing Gauss point {g} for element {el}"
-                        ))
-                    })
-            })?)
+            Some(self.extrapolate_thermal_halo(cache)?)
         } else {
             None
         };
@@ -452,10 +438,102 @@ impl PreparedDomain {
         })
     }
 
+    fn extrapolate_thermal_halo(&self, cache: &DomainSubsetCache) -> Result<BTreeMap<u32, [f64; 6]>> {
+        extrapolate_voigt6_halo(&self.ctx, &self.halo_elements, |el, g| {
+            cache
+                .gauss_points(el)
+                .and_then(|pts| pts.get(g))
+                .map(|gp| gp.eps_thermal)
+                .ok_or_else(|| {
+                    FractureError::InvalidInput(format!(
+                        "cache missing Gauss point {g} for element {el}"
+                    ))
+                })
+        })
+    }
+
+    fn ensure_no_explicit_eps_initial(&self, cache: &DomainSubsetCache) -> Result<()> {
+        for &elem_label in &self.halo_elements {
+            if let Some(pts) = cache.gauss_points(elem_label) {
+                for gp in pts {
+                    if max_norm_inf(&gp.eps_initial) > ACTIVE_FIELD_TOL {
+                        return Err(FractureError::InvalidInput(format!(
+                            "InitialStateJ7J8 does not allow nonzero eps_initial (element {elem_label})"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_interaction_eigenstrains(
+        &self,
+        cache: &DomainSubsetCache,
+        j_eig: Option<HaloEigenstrains>,
+    ) -> Result<HaloEigenstrains> {
+        let is_j7_j8 = matches!(
+            self.config.residual,
+            ResidualFormulation::InitialStateJ7J8 { .. }
+        );
+        if self.ctx.initial_stress_active && !is_j7_j8 {
+            return Err(FractureError::InvalidInput(
+                "interaction integral requires ResidualFormulation::InitialStateJ7J8 { baseline: None, .. } when initial_stress_active is true"
+                    .to_string(),
+            ));
+        }
+        if self.ctx.initial_stress_active || is_j7_j8 {
+            if is_j7_j8 && j_eig.is_none() {
+                self.ensure_no_explicit_eps_initial(cache)?;
+            }
+            let mut eig = match j_eig {
+                Some(eig) => eig,
+                None => self.prepare_halo_eigenstrains(cache, self.config.include_j_therm, false)?,
+            };
+            if self.config.include_j_therm
+                && eig.nodal_eps_thermal.is_none()
+                && eig.max_thermal > 0.0
+            {
+                eig.nodal_eps_thermal = Some(self.extrapolate_thermal_halo(cache)?);
+            }
+            if is_j7_j8 {
+                eig.nodal_eps_initial = Some(extrapolate_effective_initial_eigenstrain_halo(
+                    &self.ctx,
+                    cache,
+                    &self.halo_elements,
+                    self.young,
+                    self.poisson,
+                )?);
+            }
+            Ok(eig)
+        } else if let Some(eig) = j_eig {
+            Ok(eig)
+        } else {
+            let want_j_init = matches!(
+                self.config.residual,
+                ResidualFormulation::EigenstrainGradient {
+                    include_j_init: true
+                }
+            );
+            self.prepare_halo_eigenstrains(cache, self.config.include_j_therm, want_j_init)
+        }
+    }
+
     fn check_interaction_eigenstrain_consistency(&self, eig: &HaloEigenstrains) -> Result<()> {
         if eig.max_thermal > ACTIVE_FIELD_TOL && !self.config.include_j_therm {
             return Err(FractureError::InvalidInput(
                 "interaction integral requires include_j_therm == true when active thermal strain is present"
+                    .to_string(),
+            ));
+        }
+        if self.ctx.initial_stress_active
+            && !matches!(
+                self.config.residual,
+                ResidualFormulation::InitialStateJ7J8 { .. }
+            )
+        {
+            return Err(FractureError::InvalidInput(
+                "interaction integral requires ResidualFormulation::InitialStateJ7J8 { baseline: None, .. } when initial_stress_active is true"
                     .to_string(),
             ));
         }
@@ -500,17 +578,7 @@ impl PreparedDomain {
                 baseline,
                 omit_j7_j8_front_elems,
             } => {
-                for &elem_label in &self.halo_elements {
-                    if let Some(pts) = cache.gauss_points(elem_label) {
-                        for gp in pts {
-                            if max_norm_inf(&gp.eps_initial) > 1.0e-12 {
-                                return Err(FractureError::InvalidInput(format!(
-                                    "InitialStateJ7J8 does not allow nonzero eps_initial (element {elem_label})"
-                                )));
-                            }
-                        }
-                    }
-                }
+                self.ensure_no_explicit_eps_initial(cache)?;
                 if let Some(b) = baseline {
                     b.validate_against_cache(cache)?;
                 }
@@ -734,11 +802,7 @@ impl PreparedDomain {
             ResidualFormulation::InitialStateJ7J8 { .. }
         );
 
-        let violated = plasticity_active
-            || finite_strain_active
-            || initial_state_j7_j8_active
-            || initial_stress_active
-            || baseline_present;
+        let violated = plasticity_active || finite_strain_active || baseline_present;
 
         if violated {
             Err(MechanicalOnlyDiagnostic {
