@@ -71,6 +71,41 @@ flowchart LR
 
 </details>
 
+### How SIF Extraction & Path Independence Are Checked
+
+`crates/fracture_engine` is the stateless, deterministic 3D domain and interaction-integral kernel ported from WARP3D 18.5.0's `di*` modules, paired with `fieldcraft-WARP3D` for full nonlinear Hex20 FEA solves (see [Current Scope & Limitations](#current-scope--limitations) for its explicit validity guards).
+
+```mermaid
+flowchart TD
+    S["Shared setup: GaussPointSnapshot + crack-front triad X1 X2 X3<br/>frame/triad.rs, frame/front_area.rs, domain/rings.rs, domain/q_field.rs<br/>topological rings 1..N, smooth q-field, A_q = integral of q ds"]
+    JA["Branch A - 3D domain J-integral<br/>domain/j_integral.rs, domain/face_j.rs<br/>J_mech + J_therm/init J6 J7+J8 + J_face incl. DeformedFollower<br/>normalized J per ring = Jbar / A_q"]
+    MB["Branch B - Two-state interaction integral, M-integral<br/>interaction/m_integral.rs, interaction/aux_fields.rs, interaction/face_i.rs<br/>MechanicalOnlyReason gate, then Williams Mode I/II/III + point-force T-stress<br/>decoupled K_I K_II K_III T_11 T_33, or K_J from J_ep"]
+    V["Verification and runtime diagnostics, assemble.rs and result.rs<br/>ring_spread_pct over summary_ring_range default rings 2..=5<br/>energy_consistency_rel_err: j_from_k vs j_mean<br/>DomainDiagnostics via StationResult::diagnostics, 0-ULP f64"]
+    S --> JA
+    S --> MB
+    JA --> V
+    MB --> V
+```
+
+**Stress intensity factors & T-stress.** The 3D two-state interaction integral ($M$-integral; Walters, Paulino & Dodds) superposes FEA fields with analytical Williams asymptotic auxiliary fields along the local crack-front triad $(X_1, X_2, X_3)$ to decouple $K_I, K_{II}, K_{III}$, plus a point-force auxiliary state for $T_{11}, T_{33}$. Non-mechanical terms enter both branches: crack-face tractions (including deformed follower tractions in finite strain), thermal strain gradients ($\partial\varepsilon^{\text{th}}/\partial X_1$), and initial/weld residual strain gradients ($\partial\varepsilon^0/\partial X_1$, including elastic `InitialStateJ7J8`). When a `MechanicalOnlyReason` blocks the LEFM interaction integral (plastic or finite-strain baseline), the outcome is `InteractionOutcome::Inapplicable` and callers defer to $K_J = \sqrt{J_{ep}E'}$ — see the guards in [Current Scope & Limitations](#current-scope--limitations).
+
+**Runtime, not just test-only, diagnostics.** Every solve already populates, per station:
+
+- `StationResult.ring_spread_pct` — `100 * (max - min) / |j_mean|` over the configurable `summary_ring_range` (default rings `2..=5`; Ring 1 at the crack-tip singularity excluded, rings past the summary window may touch free boundaries). `None` with fewer than 2 summary rings or `|j_mean| <= EPSILON`.
+- `InteractionStationResult.energy_consistency_rel_err` — `|j_from_k - j_mean| / |j_mean|`, where $j_{from\_k} = (K_I^2 + K_{II}^2)/E' + K_{III}^2/(2\mu)$. `None` unless the interaction integral was computed (absent for `NotRequested`/`Inapplicable`).
+
+The derived, non-serialized `StationResult::diagnostics(summary_ring_range, DiagnosticThresholds)` (also `FractureStepResult::diagnostics(thresholds)`) repackages these as percent values with pass/fail booleans (`DomainDiagnostics`, defaults `< 1.0%` ring spread / `< 0.5%` energy mismatch) without changing `FractureStepResult` (`schema_version = 1`) or 0-ULP determinism.
+
+| Verification check | Acceptance criterion (scoped, not universal) | Scope |
+| :--- | :--- | :--- |
+| Domain path independence | Typically `< 1.0%` spread over `summary_ring_range` (default rings `2..=5`) | LEFM: `BM-01`, `BM-02`, `BM-03` (rings 2–6), `BM-04`; up to `< 1.5%` (`BM-05`, `BM-06`) and `< 2.0%` $J$ spread (`BM-05b`, combined residual/EPFM) |
+| LEFM energy consistency | $\lvert J_{\text{domain}} - [(K_I^2 + K_{II}^2)/E' + K_{III}^2/(2\mu)] \rvert / \lvert J_{\text{domain}} \rvert < 0.5\%$ | Linear-elastic benchmarks (`BM-02`) |
+| Thermal zero-identity | $J \approx 0$ under uniform free thermal expansion | Nakamura & Parks identity (`BM-04`) |
+| WARP3D 18.5.0 parity | `< 0.5%` (LEFM `BM-01`–`BM-03`), `< 1.0%` (`BM-04` thermal), `< 1.5%` (EPFM/residual `BM-05`, `BM-06`) | `43` golden fixtures (see [Verification & Benchmark Results](#verification--benchmark-results)) |
+| Determinism | 0-ULP bit-identical reruns (no `HashMap`/`HashSet` iteration order) | All domain & interaction modules |
+
+Full derivations and per-benchmark criteria: [Docs/benchmark_verification_plan_doc06.md](Docs/benchmark_verification_plan_doc06.md), [crates/fracture_engine/EGM.md](crates/fracture_engine/EGM.md), and the suites in [crates/fracture_engine/tests/](crates/fracture_engine/tests/).
+
 ---
 
 ## Current Scope & Limitations

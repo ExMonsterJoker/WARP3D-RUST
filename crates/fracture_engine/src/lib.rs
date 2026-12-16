@@ -30,9 +30,9 @@ pub use frame::{
 };
 pub use domain::{FrontQOrder, PointwiseStyle, QProfile};
 pub use result::{
-    FractureStepResult, InteractionOutcome, InteractionRingTerms, InteractionStationResult,
-    KinematicsMode, PlaneConstraint, RESULT_SCHEMA_VERSION, RingJTerms, StationResult,
-    StepMetadata,
+    DiagnosticThresholds, DomainDiagnostics, FractureStepResult, InteractionOutcome,
+    InteractionRingTerms, InteractionStationResult, KinematicsMode, PlaneConstraint,
+    RESULT_SCHEMA_VERSION, RingJTerms, StationResult, StepMetadata,
 };
 pub use snapshot::{
     AnalyticalSnapshot, CrackFaceLoad, CrackFaceTractionSet, DomainSubsetCache, ElementEntry,
