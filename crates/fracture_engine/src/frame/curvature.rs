@@ -379,6 +379,11 @@ pub fn compute_e33(
         }
     }
 
+    if !len_undisp.is_finite() || !len_disp.is_finite() {
+        return Err(FractureError::DegenerateFront(
+            "non-finite crack-front length in compute_e33".to_string(),
+        ));
+    }
     if len_undisp <= 1e-30 {
         return Ok(0.0);
     }

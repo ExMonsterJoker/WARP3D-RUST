@@ -3042,7 +3042,12 @@ fn bm01a_finite_strain_degenerate_f_guard() {
     let nan_f = [[f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     assert!(matches!(
         dom.evaluate_j(&make_snap(2, nan_f), StepMetadata { step_index: 0 }),
-        Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))
+        Err(FractureError::NonFiniteSnapshotField {
+            elem_label: Some(2),
+            gp_idx: Some(0),
+            node_label: None,
+            field: "f",
+        })
     ));
 }
 

@@ -276,9 +276,9 @@ pub fn eval_element_scalar_dx1(
                 format!("singular Jacobian in element {elem_label}"),
             )));
         };
-        if det_j <= 0.0 {
+        if !det_j.is_finite() || det_j <= 0.0 || jac_inv.iter().flatten().any(|v| !v.is_finite()) {
             return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                format!("non-positive det(J)={det_j:.3e} in element {elem_label}"),
+                format!("non-positive or non-finite det(J)={det_j:.3e} in element {elem_label}"),
             )));
         }
         let mut df_dx1 = 0.0_f64;
@@ -415,9 +415,9 @@ fn extrapolate_small_strain_halo_mapped(
                     format!("singular Jacobian in element {elem_label}"),
                 )));
             };
-            if det_j <= 0.0 {
+            if !det_j.is_finite() || det_j <= 0.0 || jac_inv.iter().flatten().any(|v| !v.is_finite()) {
                 return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                    format!("non-positive det(J)={det_j:.3e} in element {elem_label}"),
+                    format!("non-positive or non-finite det(J)={det_j:.3e} in element {elem_label}"),
                 )));
             }
 
@@ -505,5 +505,77 @@ mod tests {
                 assert!((s - expected).abs() < 1e-13);
             }
         }
+    }
+
+    #[test]
+    fn extrap_rejects_nan_jacobian() -> Result<()> {
+        use crate::snapshot::analytical::AnalyticalSnapshot;
+        use crate::snapshot::context::ElementEntry;
+        use fem::snapshot::GaussPointData;
+
+        let mut ctx = FractureContext::default();
+        for (idx, xyz) in [
+            [f64::NAN, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ctx.nodes.insert((idx + 1) as u32, xyz);
+        }
+        ctx.elements.insert(
+            1,
+            ElementEntry {
+                kind: ElementKind::Hex8,
+                nodes: (1..=8).collect(),
+                rule: Rule::Hex(2),
+                young: 200_000.0,
+                poisson: 0.3,
+            },
+        );
+        let triad = LocalTriad::from_normal_and_tangent(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+        )?;
+        let nodal: BTreeMap<u32, f64> = (1..=8).map(|n| (n, 1.0)).collect();
+        assert!(matches!(
+            eval_element_scalar_dx1(&ctx, 1, &triad, &nodal),
+            Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))
+        ));
+
+        let mut snap = AnalyticalSnapshot::new(1.0, 1);
+        snap.insert_element(
+            1,
+            vec![
+                GaussPointData {
+                    xyz_ref: [0.0; 3],
+                    f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    sigma: [0.0; 6],
+                    w_elastic_0: 0.0,
+                    w_plastic_0: 0.0,
+                    plastic_strain: 0.0,
+                    eps_thermal: [0.0; 6],
+                    eps_initial: [0.0; 6],
+                };
+                8
+            ],
+        );
+        for n in 1..=8 {
+            snap.insert_node_displacement(n, [0.0; 3]);
+        }
+        let cache = DomainSubsetCache::populate(&ctx, &[1], &snap)?;
+        assert!(matches!(
+            extrapolate_small_strain_halo(&ctx, &cache, &[1]),
+            Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))
+        ));
+        Ok(())
     }
 }

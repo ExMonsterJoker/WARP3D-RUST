@@ -329,10 +329,36 @@ fn face_traction_da(
                 )));
             }
         };
-        Ok(cross_def.map(|c| -scale * p_val * c))
+        if !p_val.is_finite() {
+            return Err(FractureError::InvalidInput(format!(
+                "non-finite crack-face pressure evaluated on element {elem_label} face {}",
+                cf.face_idx
+            )));
+        }
+        let t_da = cross_def.map(|c| -scale * p_val * c);
+        if t_da.iter().any(|c| !c.is_finite()) {
+            return Err(FractureError::InvalidInput(format!(
+                "non-finite crack-face traction evaluated on element {elem_label} face {}",
+                cf.face_idx
+            )));
+        }
+        Ok(t_da)
     } else {
         let t_g = cf.traction.evaluate_traction(xyz_g, n_hat_g).map(|c| c * scale);
-        Ok(t_g.map(|c| c * area_jac))
+        if t_g.iter().any(|c| !c.is_finite()) {
+            return Err(FractureError::InvalidInput(format!(
+                "non-finite crack-face traction evaluated on element {elem_label} face {}",
+                cf.face_idx
+            )));
+        }
+        let t_da = t_g.map(|c| c * area_jac);
+        if t_da.iter().any(|c| !c.is_finite()) {
+            return Err(FractureError::InvalidInput(format!(
+                "non-finite crack-face traction evaluated on element {elem_label} face {}",
+                cf.face_idx
+            )));
+        }
+        Ok(t_da)
     }
 }
 
@@ -371,9 +397,9 @@ fn displacement_gradients_at_face_gp(
             "singular Jacobian in element {elem_label}"
         ))));
     };
-    if det_j <= 0.0 {
+    if !det_j.is_finite() || det_j <= 0.0 || jac_inv.iter().flatten().any(|v| !v.is_finite()) {
         return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!(
-            "non-positive det(J)={det_j:.3e} in element {elem_label}"
+            "non-positive or non-finite det(J)={det_j:.3e} in element {elem_label}"
         ))));
     }
 
@@ -750,6 +776,95 @@ mod tests {
         );
         assert!(matches!(
             err_deg,
+            Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn j_face_rejects_non_finite_traction_and_nan_jacobian() -> Result<()> {
+        let triad = LocalTriad::from_normal_and_tangent(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+        )?;
+        let ring_plan = RingPlan {
+            ring: 1,
+            elements: vec![1],
+            peak_nodes: BTreeSet::from([2, 6]),
+            zero_sheet_nodes: BTreeSet::new(),
+        };
+        let mut by_elem = BTreeMap::new();
+        by_elem.insert(1, vec![0]);
+
+        for (kin, mode) in [
+            (FaceLoadKinematics::ReferenceDead, KinematicsMode::SmallStrain),
+            (FaceLoadKinematics::DeformedFollower, KinematicsMode::FiniteStrain),
+        ] {
+            let mut ctx = single_hex20_crack_face_ctx(
+                2,
+                TractionSpec::Field(FaceTractionField::pressure(|_| f64::NAN)),
+            );
+            ctx.crack_faces[0].kinematics = kin;
+            let front = CrackFront::build(
+                &ctx,
+                vec![2, 18, 6],
+                false,
+                FrontOrder::Quadratic,
+                [0.0, 1.0, 0.0],
+                SymmetryPlane::None,
+                DEFAULT_BOX_TOL_RELAT,
+            )?;
+            let snap = AnalyticalSnapshot::from_fields(
+                &ctx,
+                1.0,
+                1,
+                |xyz| GaussPointData {
+                    xyz_ref: xyz,
+                    f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    sigma: [0.0; 6],
+                    w_elastic_0: 0.0,
+                    w_plastic_0: 0.0,
+                    plastic_strain: 0.0,
+                    eps_thermal: [0.0; 6],
+                    eps_initial: [0.0; 6],
+                },
+                |_| [0.0; 3],
+            )?;
+            let cache = DomainSubsetCache::populate(&ctx, &[1], &snap)?;
+            assert!(matches!(
+                evaluate_j_face_bar(
+                    &ctx,
+                    &cache,
+                    &triad,
+                    &front,
+                    &CurvatureFit::Straight,
+                    &[],
+                    &ring_plan,
+                    &BTreeSet::from([1]),
+                    FrontQOrder::Linear,
+                    &by_elem,
+                    mode,
+                ),
+                Err(FractureError::InvalidInput(msg)) if msg.contains("non-finite")
+            ));
+        }
+
+        let mut xyz_nan = vec![[0.0_f64; 3]; 8];
+        xyz_nan[0][0] = f64::NAN;
+        let u_zero = vec![[0.0_f64; 3]; 8];
+        assert!(matches!(
+            displacement_gradients_at_face_gp(
+                ElementKind::Hex8,
+                &xyz_nan,
+                &u_zero,
+                2,
+                0.0,
+                0.0,
+                1,
+                &CurvatureFit::Straight,
+            ),
             Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))
         ));
         Ok(())
