@@ -1,5 +1,12 @@
 # WARP3D-RUST
 
+> [!IMPORTANT]
+> **Repository Status (Frozen Oracle)**
+>
+> - This standalone repository is **frozen at verified oracle baseline [`fracture-engine-oracle-v1`](https://github.com/ExMonsterJoker/WARP3D-RUST/tree/fracture-engine-oracle-v1)** (37 meshes, 43 WARP3D 18.5.0 golden fixtures, fail-loud boundary hardening, and solver-free `SE(3)` / `NaN`-`Inf` invariant verification).
+> - Active development of `crates/fracture_engine` and API 579-1 / ASME FFS-1 Part 9 integration has been consolidated into **[ExMonsterJoker/fieldcraft-WARP3D](https://github.com/ExMonsterJoker/fieldcraft-WARP3D)** (`warp3d/develop`, consolidated in [fieldcraft-WARP3D#60](https://github.com/ExMonsterJoker/fieldcraft-WARP3D/pull/60) / [`60dcaaad`](https://github.com/ExMonsterJoker/fieldcraft-WARP3D/commit/60dcaaad4105468df0e381aba2e39e1f4c4f84e8)) to maintain a single canonical source of truth with zero cross-repo drift.
+> - All verification benchmarks, golden fixtures, documentation, and technical explainer video references remain preserved here as a reproducible reference snapshot.
+
 This is a Rust port of [WARP3D](http://www.warp3d.net) for [FieldCraft](https://github.com/tangency-labs/fieldcraft) — bringing WARP3D's 3D nonlinear fracture mechanics engine (`crates/fracture_engine`, domain $J$-integral and mixed-mode interaction integral `di*` capabilities) to memory-safe, zero-FFI Rust, with an upcoming API 579-1 / ASME FFS-1 Part 9 Level 3 Fitness-For-Service (FFS) toolkit (`crates/ffs_part9`).
 
 [![Tier 1](https://github.com/ExMonsterJoker/WARP3D-RUST/actions/workflows/ci-tier1.yml/badge.svg)](.github/workflows/ci-tier1.yml)
