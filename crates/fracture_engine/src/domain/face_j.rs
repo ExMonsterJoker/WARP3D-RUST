@@ -207,15 +207,21 @@ fn deformed_face_positions(
     local_face: &[usize],
     follower_finite_strain: bool,
 ) -> Vec<[f64; 3]> {
-    if !follower_finite_strain {
+    if !follower_finite_strain || local_face.is_empty() {
         return Vec::new();
     }
+    let p0 = xyz_glob[local_face[0]];
+    let u0 = u_glob[local_face[0]];
     local_face
         .iter()
         .map(|&li| {
             let p = xyz_glob[li];
             let u = u_glob[li];
-            [p[0] + u[0], p[1] + u[1], p[2] + u[2]]
+            [
+                (p[0] - p0[0]) + (u[0] - u0[0]),
+                (p[1] - p0[1]) + (u[1] - u0[1]),
+                (p[2] - p0[2]) + (u[2] - u0[2]),
+            ]
         })
         .collect()
 }
@@ -241,6 +247,7 @@ fn face_gp_interpolation(
     let mut t_xi_g = [0.0_f64; 3];
     let mut t_eta_g = [0.0_f64; 3];
     let mut gp_q = 0.0_f64;
+    let p0 = face_xyz_g[0];
     for (i, ((&p, &ni), (&dxi_i, &deta_i))) in face_xyz_g
         .iter()
         .zip(&n_f)
@@ -249,9 +256,10 @@ fn face_gp_interpolation(
     {
         gp_q += ni * q_face[i];
         for k in 0..3 {
+            let dp = p[k] - p0[k];
             xyz_g[k] += ni * p[k];
-            t_xi_g[k] += dxi_i * p[k];
-            t_eta_g[k] += deta_i * p[k];
+            t_xi_g[k] += dxi_i * dp;
+            t_eta_g[k] += deta_i * dp;
         }
     }
     Ok(FaceGp {

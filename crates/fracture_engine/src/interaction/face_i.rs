@@ -264,6 +264,7 @@ fn face_gp_interpolation_i(
     let mut t_xi_g = [0.0_f64; 3];
     let mut t_eta_g = [0.0_f64; 3];
     let mut gp_q = 0.0_f64;
+    let p0 = face_xyz_g[0];
     for (i, ((&pg, &pl), (&ni, (&dxi_i, &deta_i)))) in face_xyz_g
         .iter()
         .zip(face_xyz_l)
@@ -272,10 +273,11 @@ fn face_gp_interpolation_i(
     {
         gp_q += ni * q_face[i];
         for k in 0..3 {
+            let dp = pg[k] - p0[k];
             xyz_g[k] += ni * pg[k];
             xyz_l[k] += ni * pl[k];
-            t_xi_g[k] += dxi_i * pg[k];
-            t_eta_g[k] += deta_i * pg[k];
+            t_xi_g[k] += dxi_i * dp;
+            t_eta_g[k] += deta_i * dp;
         }
     }
     Ok(FaceIGp {

@@ -188,7 +188,8 @@ pub fn compute_front_eigenstrain(
                 for &(xi, w) in g4 {
                     let sf = [0.5 * xi * (xi - 1.0), 1.0 - xi * xi, 0.5 * xi * (xi + 1.0)];
                     let dsf = [xi - 0.5, -2.0 * xi, xi + 0.5];
-                    let dp = [0, 1, 2].map(|c| dsf[0] * p0[c] + dsf[1] * p1[c] + dsf[2] * p2[c]);
+                    let dp = [0, 1, 2]
+                        .map(|c| dsf[1] * (p1[c] - p0[c]) + dsf[2] * (p2[c] - p0[c]));
                     let ds = fem::frame::norm(dp) * w;
                     total_len += ds;
                     for c in 0..6 {

@@ -406,7 +406,7 @@ fn extrapolate_small_strain_halo_mapped(
             for (a, &dn) in shape.derivatives().iter().enumerate() {
                 for k in 0..3 {
                     for m in 0..3 {
-                        jac[k][m] += xyz[a][k] * dn[m];
+                        jac[k][m] += (xyz[a][k] - xyz[0][k]) * dn[m];
                     }
                 }
             }
@@ -430,7 +430,7 @@ fn extrapolate_small_strain_halo_mapped(
                 ];
                 for i in 0..3 {
                     for k in 0..3 {
-                        grad_u[i][k] += u[a][i] * dn_dx[k];
+                        grad_u[i][k] += (u[a][i] - u[0][i]) * dn_dx[k];
                     }
                 }
             }
@@ -576,6 +576,98 @@ mod tests {
             extrapolate_small_strain_halo(&ctx, &cache, &[1]),
             Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn extrap_small_strain_invariant_under_large_rigid_translation() -> Result<()> {
+        use crate::snapshot::analytical::AnalyticalSnapshot;
+        use crate::snapshot::context::ElementEntry;
+        use fem::snapshot::GaussPointData;
+
+        let coords = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        let dummy_gp = vec![
+            GaussPointData {
+                xyz_ref: [0.0; 3],
+                f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                sigma: [0.0; 6],
+                w_elastic_0: 0.0,
+                w_plastic_0: 0.0,
+                plastic_strain: 0.0,
+                eps_thermal: [0.0; 6],
+                eps_initial: [0.0; 6],
+            };
+            8
+        ];
+        let mut ctx = FractureContext::default();
+        for (idx, xyz) in coords.into_iter().enumerate() {
+            ctx.nodes.insert((idx + 1) as u32, xyz);
+        }
+        ctx.elements.insert(
+            1,
+            ElementEntry {
+                kind: ElementKind::Hex8,
+                nodes: (1..=8).collect(),
+                rule: Rule::Hex(2),
+                young: 200_000.0,
+                poisson: 0.3,
+            },
+        );
+
+        // 1. Pure rigid-body translation at extreme magnitude produces exact zero strain.
+        let mut snap_zero = AnalyticalSnapshot::new(1.0, 1);
+        let u_huge = [1.0e12_f64, -2.5e12_f64, 5.0e11_f64];
+        for idx in 0..8 {
+            snap_zero.insert_node_displacement((idx + 1) as u32, u_huge);
+        }
+        snap_zero.insert_element(1, dummy_gp.clone());
+        let cache_zero = DomainSubsetCache::populate(&ctx, &[1], &snap_zero)?;
+        let nodal_zero = extrapolate_small_strain_halo(&ctx, &cache_zero, &[1])?;
+        assert_eq!(nodal_zero.len(), 8);
+        for (&node_id, eps) in &nodal_zero {
+            for (c, &got) in eps.iter().enumerate() {
+                assert_eq!(got, 0.0, "node {node_id} comp {c}: got={got:.16e}, expected=0.0");
+            }
+        }
+
+        // 2. Linear strain + rigid-body translation u0 recovers expected_eps within 1e-13.
+        //    (Note: u0 = 1e8 would quantize u_lin at ulp(1e8) ~ 1.49e-8 in IEEE 754 f64.)
+        let u0 = [1.0e2_f64, -5.0e1_f64, 2.5e1_f64];
+        let expected_eps = [1.0e-4, 2.0e-4, 3.0e-4, 4.0e-4, 5.0e-4, 6.0e-4];
+        let mut snap = AnalyticalSnapshot::new(1.0, 1);
+        for (idx, [x, y, z]) in coords.into_iter().enumerate() {
+            let u_lin = [
+                1.0e-4 * x + 2.0e-4 * y + 2.5e-4 * z,
+                2.0e-4 * x + 2.0e-4 * y + 3.0e-4 * z,
+                2.5e-4 * x + 3.0e-4 * y + 3.0e-4 * z,
+            ];
+            snap.insert_node_displacement(
+                (idx + 1) as u32,
+                [u_lin[0] + u0[0], u_lin[1] + u0[1], u_lin[2] + u0[2]],
+            );
+        }
+        snap.insert_element(1, dummy_gp);
+
+        let cache = DomainSubsetCache::populate(&ctx, &[1], &snap)?;
+        let nodal = extrapolate_small_strain_halo(&ctx, &cache, &[1])?;
+        assert_eq!(nodal.len(), 8);
+        for (&node_id, eps) in &nodal {
+            for (c, (&got, &exp)) in eps.iter().zip(expected_eps.iter()).enumerate() {
+                assert!(
+                    (got - exp).abs() < 1.0e-13,
+                    "node {node_id} comp {c}: got={got:.16e}, expected={exp:.16e}"
+                );
+            }
+        }
         Ok(())
     }
 }
