@@ -268,14 +268,7 @@ impl FieldCraftContext {
             nodes.insert(node_label, node.xyz);
         }
 
-        let mut elem_to_section: BTreeMap<u32, &model::Section> = BTreeMap::new();
-        for section in model.sections().values() {
-            if let Some(rset) = resolved.sets.get(&section.set) {
-                for &elem_label in &rset.elements {
-                    elem_to_section.insert(elem_label, section);
-                }
-            }
-        }
+        let elem_to_section = map_elements_to_sections(model.sections(), &resolved.sets)?;
 
         let mut elements = BTreeMap::new();
         for (&elem_label, elem) in model.elements() {
@@ -439,6 +432,29 @@ impl FieldCraftContext {
         ctx.validate()?;
         Ok(ctx)
     }
+}
+
+fn map_elements_to_sections<'a>(
+    sections: &'a BTreeMap<String, model::Section>,
+    resolved_sets: &BTreeMap<String, model::ResolvedSet>,
+) -> Result<BTreeMap<u32, &'a model::Section>> {
+    let mut elem_to_section: BTreeMap<u32, (&str, &'a model::Section)> = BTreeMap::new();
+    for (sec_name, section) in sections {
+        if let Some(rset) = resolved_sets.get(&section.set) {
+            for &elem_label in &rset.elements {
+                if let Some((prev_name, prev_sec)) =
+                    elem_to_section.insert(elem_label, (sec_name.as_str(), section))
+                    && prev_name != sec_name.as_str()
+                {
+                    return Err(FractureError::InvalidInput(format!(
+                        "element {elem_label} assigned to overlapping sections `{prev_name}` (material `{}`) and `{sec_name}` (material `{}`)",
+                        prev_sec.material, section.material
+                    )));
+                }
+            }
+        }
+    }
+    Ok(elem_to_section.into_iter().map(|(k, (_, sec))| (k, sec)).collect())
 }
 
 fn resolve_rule(kind: ElementKind, formulation: &Formulation) -> Result<Rule> {
@@ -612,5 +628,98 @@ mod tests {
             ctx_nl.crack_faces[1].kinematics,
             FaceLoadKinematics::ReferenceDead
         );
+    }
+
+    #[test]
+    fn from_model_with_tractions_rejects_overlapping_sections_allows_same_section_dup() {
+        let mut m_dup = single_hex8_model();
+        m_dup
+            .add_set(
+                "all_dup",
+                Set {
+                    elements: vec![1, 1],
+                    ..Set::default()
+                },
+            )
+            .unwrap();
+        m_dup
+            .replace_section(
+                "solid",
+                Section {
+                    set: "all_dup".into(),
+                    material: "steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            FieldCraftContext::from_model_with_tractions(&m_dup, "Lin", &[], &[], false).is_ok()
+        );
+
+        let mut m_ov = single_hex8_model();
+        m_ov.add_material(
+            "aluminum",
+            Material {
+                elastic: Some(Elastic::Isotropic {
+                    young: 70_000.0,
+                    poisson: 0.33,
+                }),
+                ..Material::default()
+            },
+        )
+        .unwrap();
+        m_ov.add_set(
+            "overlap",
+            Set {
+                elements: vec![1],
+                ..Set::default()
+            },
+        )
+        .unwrap();
+        m_ov.add_section(
+            "solid_alt",
+            Section {
+                set: "overlap".into(),
+                material: "aluminum".into(),
+                kind: SectionKind::Solid {},
+                formulation: Formulation::default(),
+                reference_point: None,
+            },
+        )
+        .unwrap();
+        let err = FieldCraftContext::from_model_with_tractions(&m_ov, "Lin", &[], &[], false);
+        assert!(matches!(
+            err,
+            Err(FractureError::ModelError(e))
+                if e.to_string().contains("solid") && e.to_string().contains("solid_alt")
+        ));
+
+        let resolved_sets = BTreeMap::from([
+            (
+                "all".into(),
+                model::ResolvedSet {
+                    elements: vec![1],
+                    ..model::ResolvedSet::default()
+                },
+            ),
+            (
+                "overlap".into(),
+                model::ResolvedSet {
+                    elements: vec![1],
+                    ..model::ResolvedSet::default()
+                },
+            ),
+        ]);
+        let helper_err = map_elements_to_sections(m_ov.sections(), &resolved_sets);
+        assert!(matches!(
+            helper_err,
+            Err(FractureError::InvalidInput(msg))
+                if msg.contains("solid")
+                    && msg.contains("steel")
+                    && msg.contains("solid_alt")
+                    && msg.contains("aluminum")
+        ));
     }
 }

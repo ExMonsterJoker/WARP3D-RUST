@@ -204,11 +204,13 @@ pub fn evaluate_interaction_face_bar(
     Ok(i_face_bar)
 }
 
+type FaceElementCoords = (Vec<[f64; 3]>, Vec<[f64; 3]>);
+
 fn collect_face_element_coords(
     ctx: &FractureContext,
     triad: &LocalTriad,
     entry: &ElementEntry,
-) -> Result<(Vec<[f64; 3]>, Vec<[f64; 3]>)> {
+) -> Result<FaceElementCoords> {
     let n_nodes = entry.nodes.len();
     let mut xyz_glob = Vec::with_capacity(n_nodes);
     let mut xyz_local = Vec::with_capacity(n_nodes);
@@ -262,6 +264,7 @@ fn face_gp_interpolation_i(
     let mut t_xi_g = [0.0_f64; 3];
     let mut t_eta_g = [0.0_f64; 3];
     let mut gp_q = 0.0_f64;
+    let p0 = face_xyz_g[0];
     for (i, ((&pg, &pl), (&ni, (&dxi_i, &deta_i)))) in face_xyz_g
         .iter()
         .zip(face_xyz_l)
@@ -270,10 +273,11 @@ fn face_gp_interpolation_i(
     {
         gp_q += ni * q_face[i];
         for k in 0..3 {
+            let dp = pg[k] - p0[k];
             xyz_g[k] += ni * pg[k];
             xyz_l[k] += ni * pl[k];
-            t_xi_g[k] += dxi_i * pg[k];
-            t_eta_g[k] += deta_i * pg[k];
+            t_xi_g[k] += dxi_i * dp;
+            t_eta_g[k] += deta_i * dp;
         }
     }
     Ok(FaceIGp {
@@ -322,6 +326,12 @@ fn traction_tilde(
     front_local_segments: &[([f64; 3], [f64; 3])],
 ) -> Result<([f64; 3], PolarPoint)> {
     let t_g = cf.traction.evaluate_traction(xyz_g, n_hat_g).map(|c| c * scale);
+    if t_g.iter().any(|c| !c.is_finite()) {
+        return Err(FractureError::InvalidInput(format!(
+            "non-finite crack-face traction evaluated on element {} face {}",
+            cf.elem_label, cf.face_idx
+        )));
+    }
     let t_l = triad.vector_to_local(t_g);
     let polar = polar_coords(xyz_l, curvature, front_local_segments)?;
     let (s_phi, c_phi) = polar.phi.sin_cos();
@@ -330,6 +340,12 @@ fn traction_tilde(
         t_l[1],
         -s_phi * t_l[0] + c_phi * t_l[2],
     ];
+    if t_tilde.iter().any(|c| !c.is_finite()) {
+        return Err(FractureError::InvalidInput(format!(
+            "non-finite crack-face traction evaluated on element {} face {}",
+            cf.elem_label, cf.face_idx
+        )));
+    }
     Ok((t_tilde, polar))
 }
 
@@ -526,6 +542,108 @@ mod tests {
             err,
             Err(FractureError::UnsupportedTangentialTractionInTStress { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn face_i_rejects_non_finite_traction_field() -> Result<()> {
+        let mut ctx = FractureContext::default();
+        let coords = [
+            [-2.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-2.0, 1.0, 0.0],
+            [-2.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [-2.0, 1.0, 1.0],
+        ];
+        for (i, &c) in coords.iter().enumerate() {
+            ctx.nodes.insert((i + 1) as u32, c);
+        }
+        ctx.elements.insert(
+            1,
+            ElementEntry {
+                kind: ElementKind::Hex8,
+                nodes: (1..=8).collect(),
+                rule: Rule::Hex(2),
+                young: 200_000.0,
+                poisson: 0.3,
+            },
+        );
+        let triad = LocalTriad::from_normal_and_tangent(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+        )?;
+        let front = CrackFront::build(
+            &ctx,
+            vec![2, 6],
+            false,
+            FrontOrder::Linear,
+            [0.0, 1.0, 0.0],
+            SymmetryPlane::None,
+            DEFAULT_BOX_TOL_RELAT,
+        )?;
+        let ring_plan = RingPlan {
+            ring: 1,
+            elements: vec![1],
+            peak_nodes: BTreeSet::from([2, 6]),
+            zero_sheet_nodes: BTreeSet::new(),
+        };
+        let mut by_elem = BTreeMap::new();
+        by_elem.insert(1, vec![0]);
+
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut c = ctx.clone();
+            c.crack_faces.push(CrackFaceLoad {
+                elem_label: 1,
+                face_idx: 2,
+                traction: TractionSpec::Field(
+                    crate::snapshot::context::FaceTractionField::traction(move |_| {
+                        [bad, 0.0, 0.0]
+                    }),
+                ),
+                schedule: LoadSchedule::GlobalLoadFactor,
+                kinematics: FaceLoadKinematics::ReferenceDead,
+            });
+            let snap = AnalyticalSnapshot::from_fields(
+                &c,
+                1.0,
+                1,
+                |xyz| GaussPointData {
+                    xyz_ref: xyz,
+                    f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    sigma: [0.0; 6],
+                    w_elastic_0: 0.0,
+                    w_plastic_0: 0.0,
+                    plastic_strain: 0.0,
+                    eps_thermal: [0.0; 6],
+                    eps_initial: [0.0; 6],
+                },
+                |_| [0.0; 3],
+            )?;
+            let cache = DomainSubsetCache::populate(&c, &[1], &snap)?;
+            assert!(matches!(
+                evaluate_interaction_face_bar(
+                    &c,
+                    &cache,
+                    &triad,
+                    &front,
+                    &CurvatureFit::Straight,
+                    &[],
+                    &ring_plan,
+                    &BTreeSet::from([1]),
+                    FrontQOrder::Linear,
+                    200_000.0,
+                    0.3,
+                    PlaneConstraint::PlaneStrain,
+                    &by_elem,
+                ),
+                Err(FractureError::InvalidInput(msg)) if msg.contains("non-finite")
+            ));
+        }
         Ok(())
     }
 }
